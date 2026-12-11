@@ -1,155 +1,199 @@
 # sdcwatch
 
-Find GPUs that compute wrong answers without raising an error.
+**Find GPUs that give wrong answers without telling anyone.**
 
-Silent data corruption (SDC) happens when a chip returns a wrong number and nothing crashes. No ECC error, no XID, no NaN. The training run keeps going on bad math, or a model quietly gets worse. Meta has said publicly that it sees SDC in roughly one of every few hundred GPUs, and the Open Compute Project's 2025 SDC white paper (written by NVIDIA, Meta, Google, AMD, Intel, Arm and Microsoft) says there is still no standard benchmark for it. Large labs build their own tools. Most teams renting GPUs have nothing.
+Sometimes a GPU does the math wrong and nothing crashes. No error message, no warning in the logs. A training run keeps going on bad numbers, or a model in production slowly gets worse, and nobody knows why. This is called **silent data corruption (SDC)**.
 
-sdcwatch has two parts:
+It is rare for any one chip, but common across a big cluster. Meta and Google have both written about it in their own fleets ([Meta, 2021](https://arxiv.org/abs/2102.11245), [Google, 2021](https://doi.org/10.1145/3458336.3465297)). Big labs build private tools to catch it. Most teams renting GPUs have nothing.
 
-1. **`sdcwatch check`**, a health check you run for a few minutes on a node (daily, or before a big job). It runs checked matrix multiplies on every GPU and tells you which GPU, if any, is getting wrong answers.
-2. **A PyTorch library** that checks every `nn.Linear` while your model trains or serves, with a fused Triton kernel that catches faults inside the matmul accumulator.
-
-Status: alpha. The detection numbers below come from real runs on 3x RTX A4000. The `check` command is new in 0.1.0 and has so far been tested on CPU only. If you run it on real GPUs, please [share your results](#share-your-results).
-
-## Quick start
+sdcwatch is a free, open source check you can run on your own GPUs in a few minutes.
 
 ```bash
 pip install git+https://github.com/Rrocketter/sdcwatch
-sdcwatch selftest --quick     # flips one bit on purpose and confirms it gets caught (15 s)
-sdcwatch check                # 2 minute check on every visible GPU
+sdcwatch selftest --quick   # breaks one result on purpose and shows that it gets caught
+sdcwatch check              # 2 minute check of every GPU on this machine
 ```
 
-Here is the self-test on a laptop CPU (`sdcwatch selftest --device cpu --size 256 --seconds 5`). One bit was flipped on purpose in one run out of 5,872, and both the checksum and the repeat test caught it:
+> **Status: early.** Detection numbers below come from real runs on 3x RTX A4000. The `check` command is new and has only been tested on CPU so far. If you run it on real GPUs, please [share your results](#share-your-results).
+
+## How it works
+
+### The idea in one example
+
+Multiply a row of numbers by a matrix. Then add up the answer. There is a shortcut that gives the same total a second way, without redoing the multiply:
 
 ```
-sdcwatch 0.1.0 health check: backend torch, fp32, 256x256 matmuls, 5 s budget
+x = [1, 2]        W = [[3, 4],      answer y = x times W  = [11, 17]
+                       [5, 6]]      total of y            = 28
 
+shortcut: add up each column of W first:  c = [3+5, 4+6] = [8, 10]
+          then x times c = 1*8 + 2*10                    = 28   ✓ matches
+```
+
+If the GPU makes a mistake and returns `[11, 19]`, the total becomes 30, the shortcut still says 28, and the mismatch gives it away. This trick is called **algorithm-based fault tolerance (ABFT)**. It is cheap, because the shortcut is far less work than the multiply itself.
+
+sdcwatch does this check **inside** the GPU's matrix multiply, before the result is rounded down to a smaller number format. That detail is what lets it catch small errors, not only huge ones.
+
+```mermaid
+flowchart LR
+    IN["Inputs x and W"] --> MUL["Matrix multiply<br/>(tensor cores)"]
+    IN --> SC["Shortcut: x times c<br/>(c saved ahead of time)"]
+    MUL --> TOT["Total of each row"]
+    MUL --> OUT["Round and save the result"]
+    TOT --> CMP{"Same total?"}
+    SC --> CMP
+    CMP -- "yes" --> OK["OK"]
+    CMP -- "no" --> BAD["Flag this GPU"]
+```
+
+### What `sdcwatch check` does
+
+Every GPU gets the exact same inputs and runs the same multiplies over and over until time runs out. Three tests watch every result:
+
+```mermaid
+flowchart LR
+    T["Same test inputs<br/>for every GPU"] --> G0["GPU 0"]
+    T --> G1["GPU 1"]
+    T --> G2["GPU 2"]
+    G0 --> C0["1. Checksum<br/>2. Same answer every time?"]
+    G1 --> C1["1. Checksum<br/>2. Same answer every time?"]
+    G2 --> C2["1. Checksum<br/>2. Same answer every time?"]
+    C0 --> V{"3. Do the GPUs<br/>agree with each other?"}
+    C1 --> V
+    C2 --> V
+    V --> R["Report: PASS or FAIL for each GPU"]
+```
+
+1. **Checksum.** The trick above, on every result.
+2. **Same answer every time.** The same inputs must give the exact same bits on every run. If an answer changes, something is wrong.
+3. **GPUs agree.** GPUs of the same model must give identical answers. If one disagrees with the others, it is named as the bad one. This catches a GPU that is wrong in the same way every time.
+
+### Example output
+
+This is the self-test on a laptop CPU. One bit was flipped on purpose in one run out of 5,872, and two tests caught it:
+
+```
 Dev  Model                           Runs  TFLOP/s  Worst ratio  Result
 0    CPU                             5872     0.04          204  FAIL
      - checksum mismatch on 1 of 5872 runs (worst 204x noise, limit 8x)
      - same inputs gave different outputs on 1 runs
 ```
 
-On a multi-GPU node, a GPU whose output disagrees with the other GPUs of the same model also gets a line like `pattern 2: output differs from the other 3 GPUs of this model`.
+"Worst ratio" is how far off the worst total was, compared to normal rounding noise. Healthy hardware stays below 1. Anything above 8 fails.
 
-The exit code is 0 when every GPU passes, 1 when any GPU fails, and 2 on errors, so you can wire it into a scheduler or a node health script. `--json report.json` writes the full report.
-
-Useful flags: `--seconds 300`, `--quick` (15 s), `--gpus 0,1,2`, `--dtype fp32`, `--backend torch` (plain PyTorch, any device), `--device cpu` (try it on a laptop).
-
-## What the check does
-
-Every GPU runs the same fixed matrix multiplies over and over until time runs out. Three separate tests look at every result:
-
-| Test | How it works | What it catches |
-|---|---|---|
-| Checksum (ABFT) | The row sums of the output must equal `x . c`, where `c` holds the column sums of the weights. The Triton kernel compares them on the fp32 accumulator, before rounding. | A wrong multiply or add anywhere in a row |
-| Repeatability | The kernel config is fixed, so the same inputs must give the exact same bits every time | Faults that come and go between runs |
-| Cross-GPU vote | GPUs of the same model run the same kernel on the same inputs, so they must agree bit for bit. With 3 or more, the odd one out is named. | A GPU that is wrong the same way every time, which the first two tests can miss |
-
-### What it touches on your machine
-
-It is built to be safe to run on someone else's cluster:
-
-- It only allocates and reads its own GPU memory. A 2048 run uses well under 1 GB per GPU.
-- It needs no root, no driver changes, no kernel modules, and writes no files unless you pass `--json`.
-- It sends nothing over the network. Result sharing is off unless you turn it on (see [docs/TELEMETRY.md](docs/TELEMETRY.md)).
-- The code is short. `sdcwatch/healthcheck.py` and `sdcwatch/backends/` are the whole check.
-
-To run it on a schedule at low priority, see [deploy/](deploy/) for a Kubernetes CronJob and a systemd timer.
-
-## In-run detection for PyTorch
-
-```python
-import torch
-from sdcwatch import ABFTMonitor, EventLog
-
-log = EventLog()
-abft = ABFTMonitor(model, log, fused=True)   # fused=False works on any device
-
-abft.start_calibration()
-with torch.no_grad():
-    for batch in clean_batches[:50]:
-        model(batch)
-abft.finish_calibration(margin=8.0)
-
-out = model(x)
-abft.flush()          # one device sync reads every layer's result
-if log.events:
-    print(log.events)  # which layer, which check, how far over the limit
-
-# in training, after each optimizer step:
-abft.flush()
-abft.refresh(model)
-```
-
-For data-parallel training, `sdcwatch.distributed.ReplicaChecker` compares an exact digest of every GPU's weights after each step and names the GPU whose copy drifted.
-
-| Detector | What it checks | When it runs |
-|---|---|---|
-| `ABFTMonitor(fused=True)` | Checksum on the fp32 accumulator inside a Triton matmul, one kernel launch per layer | Every forward pass |
-| `ABFTMonitor` (unfused) | Same checksum on the stored output, from a forward hook | Every forward pass |
-| `ReplicaChecker` | Exact weight digest compared across data-parallel ranks, majority vote | After each optimizer step |
-| `WeightFingerprint` | Hash of all parameter bytes | Periodically |
-| `CanaryCheck` | Fixed input must reproduce its recorded output | Periodically |
-| `ActivationStats` | Layer output magnitude far outside its learned range | Every forward pass |
+The command exits with `0` if every GPU passes, `1` if any fails, and `2` if it could not run. That makes it easy to plug into a scheduler or a node health script.
 
 ## Results so far
 
-Fault injection on 3x RTX A4000, one random bit flip per trial inside the matmul accumulator (like a bad tensor core result), 400 faults per row and 100 clean runs. "Severe" means a NaN/Inf or a logit moved by more than 1% of its scale. "Minor" means a smaller but real change.
+Each test flipped one random bit inside the matrix multiply, the way a faulty chip would, then checked whether it was caught. The chart shows **small** faults, the hard ones to see. Large faults were caught 100% of the time by the fused check in every setting.
 
-| Config | Checksum on stored output: severe / minor | Fused accumulator check: severe / minor | False alarms | Overhead vs plain PyTorch |
-|---|---|---|---|---|
-| bf16, 117M params | 21/28 (75%) / 6/149 (4%) | 28/28 (100%) / 142/149 (95%) | 0/100 | 1.18x |
-| bf16, 938M params | 9/11 (82%) / 1/76 (1%) | 11/11 (100%) / 65/76 (86%) | 0/100 | 1.21x |
-| TF32, 117M | 22/26 (85%) / 50/216 (23%) | 26/26 (100%) / 154/216 (71%) | 0/100 | 1.46x |
-| fp32, 117M | 27/27 (100%) / 129/130 (99%) | 27/27 (100%) / 129/130 (99%) | 0/100 | 1.36x |
+![Share of small faults caught. Checksum on the stored output: 4%, 1%, 23%, 99%. sdcwatch's fused check: 95%, 86%, 71%, 99%.](docs/img/minor-fault-recall.svg)
 
-Naming the bad GPU in 3-rank data-parallel training (bf16, 200 trials): sign and exponent accumulator faults named correctly 100/100, weight faults 100/100, zero wrong GPUs blamed.
+The gray bars are the textbook way: check the answer after it is saved. In bf16 (the format most AI training uses) the saved answer is rounded so much that small faults hide in the rounding. Checking inside the multiply, before rounding, fixes that. Across all of these runs, a healthy GPU was never flagged (0 false alarms out of 100 clean runs per setting).
 
-The overhead in that table is for checking every layer during a real run. A newer kernel (one launch per layer, compare done inside the matmul) passes all tests on CPU and is waiting on its GPU timing run. The health check does not have this cost, since it runs on its own.
+In 3-GPU training, sdcwatch also named the right faulty GPU in 100 of 100 trials for large faults, and never blamed a healthy one.
 
-Reproduce with `bash scripts/run_gpu_suite.sh`.
+## Is it safe to run on my cluster?
+
+Yes. It was built so a cluster operator can try it without a security review.
+
+| | |
+|---|---|
+| Root access | Not needed |
+| Changes to the machine | None. No drivers, no kernel modules, no GPU resets |
+| Files written | None, unless you pass `--json` |
+| Network | Nothing is sent anywhere. Sharing is off unless you turn it on ([details](docs/TELEMETRY.md)) |
+| GPU memory | Well under 1 GB per GPU |
+| Code to review | `sdcwatch/healthcheck.py` and `sdcwatch/backends/`, a few hundred lines |
+
+To run it every day at the lowest priority, so real jobs always come first, see [deploy/](deploy/) for a Kubernetes CronJob and a systemd timer.
+
+## How it compares
+
+| Tool | What it watches | Catches a GPU that silently returns wrong math? |
+|---|---|---|
+| ECC memory | Bit flips in stored memory | No. The math units are not covered |
+| Driver error monitoring (XID errors, NVSentinel) | Errors the GPU reports | No. A silent fault reports nothing |
+| NVIDIA DCGM diagnostics | NVIDIA's own test suite, GPU taken out of service | Sometimes. Use it together with sdcwatch |
+| **sdcwatch** | The math results themselves | **Yes. That is the whole point** |
+
+These tools work well together. sdcwatch covers the gap the others leave.
+
+## Use it inside training
+
+The same check can watch every layer of a PyTorch model while it trains or serves:
+
+```python
+from sdcwatch import ABFTMonitor, EventLog
+
+log = EventLog()
+monitor = ABFTMonitor(model, log, fused=True)   # fused=False works on any device
+
+monitor.start_calibration()          # learn what "normal" looks like
+for batch in clean_batches[:50]:
+    model(batch)
+monitor.finish_calibration()
+
+model(x)
+monitor.flush()
+print(log.events)                    # which layer, how far off
+```
+
+For data-parallel training, `sdcwatch.distributed.ReplicaChecker` compares every GPU's copy of the weights after each step and names the one that drifted. Checking every layer of a real run currently costs about 20% speed in bf16. Cutting that is the next engineering goal.
+
+## Options
+
+| Flag | What it does |
+|---|---|
+| `--seconds 300` | How long to run (default 120) |
+| `--quick` | 15 second run |
+| `--gpus 0,1,2` | Check only these GPUs |
+| `--dtype fp32` | Number format: `bf16` (default on GPU), `fp16`, `fp32` |
+| `--backend torch` | Plain PyTorch, works on any device but is less sensitive |
+| `--device cpu` | Try it on a laptop |
+| `--json report.json` | Save the full report |
+| `--share` | Print an anonymous summary you can share |
 
 ## Limits
 
-- Faults are simulated as single bit flips. Real SDC is often data-dependent and repeats on specific chips. Real-fleet data is the main thing missing.
-- Only matmuls are checked. Attention inside fused kernels (FlashAttention, SDPA), normalization, the backward pass and the optimizer step are not covered yet.
-- The fused kernel targets NVIDIA GPUs. Triton also compiles for AMD GPUs, but that path is untested. Other chips use the slower `torch` backend.
-- 4 data patterns per check is a small sample of the input space.
+- So far, faults are simulated by flipping single bits. Real faulty chips can be pickier, failing only on certain inputs. Data from real fleets is the biggest missing piece.
+- Only matrix multiplies are checked. Attention kernels, the backward pass and the optimizer step are not covered yet.
+- The fast kernel targets NVIDIA GPUs. It may also run on AMD GPUs through Triton, but that is untested. Other chips use the slower `torch` backend.
 
 ## Roadmap
 
-Good GPU clouds run a full stack of reliability checks. sdcwatch starts with the piece that is least covered by existing open tools.
+```mermaid
+flowchart LR
+    A["Burn-in<br/>when a node joins<br/><i>planned</i>"] --> B["Preflight<br/>before each job<br/><b>check --quick</b>"]
+    B --> C["Active check<br/>a few minutes, daily<br/><b>check</b>"]
+    C --> D["In-run monitoring<br/>always on<br/><b>ABFTMonitor</b>"]
+```
 
-| Stage | When it runs | Status |
-|---|---|---|
-| Burn-in | When a node joins the fleet (hours to days) | Planned: long `check` runs plus stress patterns |
-| Preflight | Before each job (seconds to minutes) | `sdcwatch check --quick` |
-| Active check | Periodically, a few minutes, low priority | `sdcwatch check` (this release) |
-| Passive monitoring | Always on, from logs and in-run checks | `ABFTMonitor`, `ReplicaChecker`. For XID and driver errors, use NVIDIA's NVSentinel or DCGM. |
+Next up:
 
-Next:
-
-1. Test the check on real fleets and measure false alarm rates over thousands of runs.
-2. AMD backend (Triton on ROCm), then TPU and Trainium backends.
-3. More data patterns and a stress mode for burn-in.
-4. Coverage for attention and the backward pass.
+1. Run on real fleets and measure false alarms over thousands of checks.
+2. Support AMD GPUs, then TPU and Trainium.
+3. More test patterns and a long stress mode for burn-in.
+4. Cover attention and the backward pass.
 
 ## Share your results
 
-Real data on how often GPUs fail silently is almost never published. If you run sdcwatch on real hardware, you can help:
+Real numbers on how often GPUs fail silently are almost never published. You can help:
 
 ```bash
 sdcwatch check --share
 ```
 
-This prints a short anonymous summary (GPU model, pass/fail counts, software versions, nothing that identifies you or your machine). Paste it into a [Share your results](https://github.com/Rrocketter/sdcwatch/issues/new?template=share-results.md) issue. Details in [docs/TELEMETRY.md](docs/TELEMETRY.md).
+This prints a short anonymous summary (GPU model, pass or fail, software versions, nothing that identifies you or your machine). Paste it into a [Share your results](https://github.com/Rrocketter/sdcwatch/issues/new?template=share-results.md) issue. Exactly what is included is listed in [docs/TELEMETRY.md](docs/TELEMETRY.md).
 
 ## Learn more
 
-- [docs/DESIGN.md](docs/DESIGN.md): why the code works the way it does
-- [CONTRIBUTING.md](CONTRIBUTING.md): how to run the tests and add a backend
-- [Open Compute Project, SDC in AI (2025)](https://www.opencompute.org/): the industry white paper
+- [docs/DESIGN.md](docs/DESIGN.md): the design decisions and their tradeoffs
+- [CONTRIBUTING.md](CONTRIBUTING.md): run the tests, or add support for new hardware
+- [Silent Data Corruptions at Scale](https://arxiv.org/abs/2102.11245) (Meta, 2021)
+- [Detecting silent data corruptions in the wild](https://arxiv.org/abs/2203.08989) (Meta, 2022)
+- [Cores that don't count](https://doi.org/10.1145/3458336.3465297) (Google, HotOS 2021)
+- Huang and Abraham, "Algorithm-Based Fault Tolerance for Matrix Operations" (IEEE Transactions on Computers, 1984), the original ABFT paper
 
 ## License
 
