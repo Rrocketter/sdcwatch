@@ -1,0 +1,96 @@
+"""Command line: `sdcwatch check`, `sdcwatch selftest`, `sdcwatch telemetry`."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from . import __version__
+
+
+def _add_check_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--seconds", type=float, default=120.0, help="time budget for the whole check (default 120)")
+    p.add_argument("--quick", action="store_true", help="15 second check")
+    p.add_argument("--dtype", choices=["bf16", "fp16", "fp32"], default=None,
+                   help="default bf16 with the Triton backend, fp32 with the torch backend")
+    p.add_argument("--size", type=int, default=None, help="matrix size (default 2048 on GPU, 256 on CPU)")
+    p.add_argument("--backend", choices=["auto", "triton", "torch"], default="auto")
+    p.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None, help="device type (default: auto)")
+    p.add_argument("--gpus", default=None, help="comma-separated GPU indices to check (default: all visible)")
+    p.add_argument("--threshold", type=float, default=8.0, help="checksum limit in fp32 noise units (default 8)")
+    p.add_argument("--json", metavar="PATH", default=None, help="also write the full report as JSON")
+
+
+def _run(args, inject_on=None):
+    from .backends import get_backend
+    from .healthcheck import format_report, run_check
+    seconds = 15.0 if args.quick else args.seconds
+    dtype = args.dtype or ("bf16" if get_backend(args.backend, args.device).name == "triton" else "fp32")
+    gpus = [int(g) for g in args.gpus.split(",")] if args.gpus else None
+    rep = run_check(seconds=seconds, size=args.size, dtype=dtype, backend=args.backend,
+                    device_type=args.device, devices=gpus, threshold=args.threshold, inject_on=inject_on)
+    print(format_report(rep))
+    if args.json:
+        with open(args.json, "w") as fh:
+            json.dump(rep.to_dict(), fh, indent=2)
+        print(f"Report written to {args.json}")
+    return rep
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="sdcwatch", description="Find GPUs that compute wrong answers silently.")
+    ap.add_argument("--version", action="version", version=f"sdcwatch {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("check", help="run the active health check on every GPU")
+    _add_check_args(pc)
+    pc.add_argument("--share", action="store_true",
+                    help="share an anonymous summary of this run (see docs/TELEMETRY.md)")
+
+    ps = sub.add_parser("selftest", help="flip one bit on purpose and confirm the check catches it")
+    _add_check_args(ps)
+    ps.add_argument("--inject-gpu", type=int, default=None, help="device to corrupt (default: the first)")
+
+    pt = sub.add_parser("telemetry", help="show whether result sharing is on, and what it would send")
+    pt.add_argument("action", choices=["status"], nargs="?", default="status")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "telemetry":
+        from . import telemetry
+        on = telemetry.enabled()
+        print(f"Result sharing is {'ON' if on else 'OFF'} (SDCWATCH_TELEMETRY).")
+        print("It is off by default. See docs/TELEMETRY.md for exactly what a shared report contains.")
+        return 0
+
+    try:
+        if args.cmd == "selftest":
+            from .backends import get_backend
+            devs = get_backend(args.backend, args.device).devices()
+            if args.gpus:
+                keep = {int(g) for g in args.gpus.split(",")}
+                devs = [d for d in devs if d.index in keep]
+            target = args.inject_gpu if args.inject_gpu is not None else (devs[0].index if devs else 0)
+            if args.seconds == 120.0 and not args.quick:
+                args.quick = True
+            rep = _run(args, inject_on=target)
+            caught = [d for d in rep.devices if d.status == "fail"]
+            if [d.index for d in caught] == [target]:
+                print("\nSelf-test PASSED: the flipped bit was caught on the right device, and nothing else was flagged.")
+                return 0
+            print("\nSelf-test FAILED: the check did not flag exactly the corrupted device.")
+            return 1
+
+        rep = _run(args)
+        from . import telemetry
+        if telemetry.enabled(args.share):
+            print()
+            print(telemetry.share(rep))
+        return 0 if rep.ok else 1
+    except RuntimeError as e:
+        print(f"sdcwatch: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

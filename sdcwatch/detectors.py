@@ -1,0 +1,422 @@
+"""Detectors for silent data corruption in PyTorch models.
+
+- ABFTMonitor: algorithm-based fault tolerance for nn.Linear. Uses checksum
+  vectors of the weights stored at attach time, so it catches both corrupted
+  results (transient compute faults) and corrupted stored weights.
+  fused=True runs every Linear through a Triton kernel that checks the fp32
+  accumulator before rounding (see triton_abft.py).
+- WeightFingerprint: cheap exact checksum of all parameters, to compare across
+  time (inference) or across data-parallel replicas (training).
+- CanaryCheck: run a fixed known-answer input and compare with the recorded output.
+- ActivationStats: running statistics of per-layer output norms; flags outliers.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import types
+from dataclasses import dataclass
+from typing import List, Optional
+
+import torch
+import torch.nn as nn
+
+
+@dataclass
+class Event:
+    detector: str
+    module_name: str
+    detail: str
+
+
+class EventLog:
+    def __init__(self) -> None:
+        self.events: List[Event] = []
+
+    def add(self, e: Event) -> None:
+        self.events.append(e)
+
+    def clear(self) -> None:
+        self.events.clear()
+
+    def detectors(self) -> set:
+        return {e.detector for e in self.events}
+
+
+class _FusedLinearFn(torch.autograd.Function):
+    """Forward through the checked Triton kernel; backward with plain matmuls
+    (the backward pass is not checked yet)."""
+
+    @staticmethod
+    def forward(ctx, x2, w, b, holder, kwargs):
+        from .triton_abft import abft_linear
+        y, part, exp, bound, outpart = abft_linear(x2, w, b, **kwargs)
+        holder["stats"] = (part, exp, bound, outpart)
+        ctx.save_for_backward(x2, w)
+        ctx.has_bias = b is not None
+        return y
+
+    @staticmethod
+    def backward(ctx, gy):
+        x2, w = ctx.saved_tensors
+        gx = gy @ w
+        gw = gy.t() @ x2
+        gb = gy.sum(0) if ctx.has_bias else None
+        return gx, gw, gb, None, None
+
+
+class ABFTMonitor:
+    """Checksum check on every nn.Linear output.
+
+    For y = x W^T + b, the row sum of y must equal x . c + sum(b), where c is the
+    column sum of W (c_j = sum_i W_ij). c is stored once at attach time, so a
+    flipped weight bit changes y but not c, and is caught.
+
+    Unfused (default): a forward hook recomputes the row sum of the stored output.
+    The tolerance scales with the floating point error of the sums, including the
+    rounding of outputs to the output dtype, which dominates in bf16.
+
+    fused=True: every Linear runs through a Triton matmul that compares the row
+    sum of the fp32 accumulator, before rounding, with x . c. The clean error is
+    fp32 noise only, in every precision. check_store=True also re-reads the stored
+    output and compares its row sum with the one the kernel wrote, to catch faults
+    on the store path or in memory after the store (logged as name + "_store").
+    """
+
+    def __init__(self, model: nn.Module, log: EventLog, tau: float = 64.0, name: str = "abft",
+                 deferred: Optional[bool] = None, fused: bool = False, check_store: bool = False,
+                 tf32: Optional[bool] = None) -> None:
+        """deferred: keep results on the device and only read them in flush(), so the
+        check never forces a GPU sync mid-forward. Defaults to True on CUDA."""
+        self.log = log
+        if deferred is None:
+            deferred = any(p.is_cuda for p in model.parameters())
+        self.deferred = deferred
+        self._pending = []
+        self.name = name
+        self.tau = tau  # used for layers that were not calibrated
+        self.layer_tau = {}
+        self.calibrating = False
+        self._max_ratio = {}
+        self.handles = []
+        self.state = {}
+        self.fused = fused
+        self.check_store = check_store
+        self.kernel_check = True  # set False to time the bare Triton matmul
+        self.tf32 = torch.backends.cuda.matmul.allow_tf32 if tf32 is None else tf32
+        self._mods = {}
+        self._slots = {}  # fused: key -> index in self._res
+        self._res = None  # fused: worst ratio per check since the last flush, on the device
+        self._res_dirty = False
+        if fused:
+            from . import triton_abft
+            dev = next(model.parameters()).device
+            if not triton_abft.available(dev):
+                raise RuntimeError(f"fused ABFT needs Triton on CUDA (or TRITON_INTERPRET=1 on CPU); got {dev}")
+        for name, m in model.named_modules():
+            if isinstance(m, nn.Linear):
+                self._attach(name, m)
+
+    # ---------------------------------------------------------------- attach
+    @torch.no_grad()
+    def _attach(self, name: str, m: nn.Linear) -> None:
+        if self.fused:
+            if "forward" in m.__dict__:
+                raise RuntimeError(f"{name} already has a patched forward (two fused monitors?)")
+            self._mods[name] = m
+            for key in (name, name + "#store"):
+                self._slots[key] = len(self._slots)
+            self.state[name] = self._fused_state(m)
+            m.forward = types.MethodType(lambda mod, x, name=name: self._fused_forward(name, mod, x), m)
+            self.handles.append(m.register_forward_hook(
+                lambda mod, inp, out, name=name: self._check_fused(name, mod, out)))
+            return
+        w = m.weight.detach()
+        acc = torch.float64 if w.device.type == "cpu" else torch.float32
+        c = w.to(acc).sum(0)
+        c_abs = w.to(acc).abs().sum(0)
+        b = m.bias.detach().to(acc) if m.bias is not None else None
+        self.state[name] = (c, c_abs, b, acc, torch.finfo(w.dtype).eps)
+        self.handles.append(m.register_forward_hook(
+            lambda mod, inp, out, name=name: self._check(name, inp[0], out)))
+
+    @torch.no_grad()
+    def _fused_state(self, m: nn.Linear) -> dict:
+        from .triton_abft import column_sums
+        c, cabs = column_sums(m.weight.detach(), tf32=self.tf32)
+        if m.bias is not None:
+            bf = m.bias.detach().float()
+            bsum, babs = bf.sum().reshape(1), bf.abs().sum().reshape(1)
+        else:
+            bsum = babs = torch.zeros(1, device=m.weight.device)
+        return {"c": c, "cabs": cabs, "bsum": bsum, "babs": babs}
+
+    # ------------------------------------------------------------ calibration
+    def start_calibration(self) -> None:
+        """Run clean batches after this to measure normal rounding error per layer."""
+        self.flush()  # do not mix pending checks into the calibration
+        self.calibrating = True
+        self._max_ratio.clear()
+
+    def finish_calibration(self, margin: float = 8.0, floor: float = 1e-3) -> dict:
+        """Set each layer's threshold to margin x the worst clean error seen.
+
+        The analytic bound is very loose in practice (clean errors sit near
+        0.001x of it), so calibration makes the check far more sensitive.
+        """
+        self.flush()
+        self.calibrating = False
+        self.layer_tau = {k: max(v * margin, floor) for k, v in self._max_ratio.items()}
+        return dict(self.layer_tau)
+
+    @torch.no_grad()
+    def refresh(self, model: nn.Module) -> None:
+        """Recompute checksums after a legitimate weight update (optimizer step)."""
+        for name, m in model.named_modules():
+            if name not in self.state:
+                continue
+            if self.fused:
+                self.state[name] = self._fused_state(m)
+                continue
+            w = m.weight.detach()
+            c, c_abs, b, acc, eps = self.state[name]
+            bb = m.bias.detach().to(acc) if m.bias is not None else None
+            self.state[name] = (w.to(acc).sum(0), w.to(acc).abs().sum(0), bb, acc, eps)
+
+    # ------------------------------------------------------------ unfused path
+    @torch.no_grad()
+    def _check(self, name: str, x: torch.Tensor, y: torch.Tensor) -> None:
+        c, c_abs, b, acc, eps = self.state[name]
+        x = x.to(acc)
+        expected = x @ c
+        bound = x.abs() @ c_abs
+        if b is not None:
+            expected = expected + b.sum()
+            bound = bound + b.abs().sum()
+        yy = y.to(acc)
+        got = yy.sum(-1)
+        n = y.shape[-1] + x.shape[-1]
+        # Expected clean error has two parts: rounding the outputs to the output
+        # dtype (grows with the size of the outputs, dominant in bf16/fp16), and
+        # accumulation error (grows with sum |x||W|, dominant in fp32).
+        scale = eps * yy.norm(dim=-1).nan_to_num(posinf=0.0) + torch.finfo(torch.float32).eps * math.sqrt(n) * bound + 1e-30
+        diff = (got - expected).abs()
+        finite = torch.isfinite(got)
+        if self.calibrating:
+            r = torch.where(finite, diff / scale, torch.zeros_like(diff)).max()
+        else:
+            tol = self.layer_tau.get(name, self.tau) * scale
+            r = torch.where(finite, diff / tol, torch.full_like(diff, float("inf"))).max()
+        self._queue(name, self.name, r)
+
+    # -------------------------------------------------------------- fused path
+    def _fused_forward(self, name: str, m: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+        from .triton_abft import AccFault, abft_linear
+        st = self.state[name]
+        K, N = m.in_features, m.out_features
+        x2 = x.reshape(-1, K)
+        fault = None
+        f = m.__dict__.get("_sdc_acc_fault")
+        if f is not None and not f.fired:
+            fault = AccFault(f.flat_index // N, f.flat_index % N, f.bit, f.kfrac)
+            f.fired = True
+        chk = self.kernel_check
+        kw = dict(c=st["c"] if chk else None, cabs=st["cabs"] if chk else None, check=chk,
+                  store_sum=chk and self.check_store, fault=fault, tf32=self.tf32)
+        inkernel = chk and not self.check_store
+        if inkernel:
+            # the matmul kernel compares the checksums itself and writes into self._res
+            if self._res is None:
+                self._res = torch.zeros(len(self._slots), device=x.device, dtype=torch.float32)
+            kw.update(res=self._res, slot=self._slots[name], bsum=st["bsum"], babs=st["babs"])
+        holder = {}
+        w, b = m.weight, m.bias
+        if torch.is_grad_enabled() and (x2.requires_grad or w.requires_grad):
+            y = _FusedLinearFn.apply(x2, w, b, holder, kw)
+        else:
+            y, *stats = abft_linear(x2, w.detach(), None if b is None else b.detach(), **kw)
+            holder["stats"] = tuple(stats)
+        m._sdc_stats = "inkernel" if inkernel else holder["stats"]
+        return y.view(*x.shape[:-1], N)
+
+    @torch.no_grad()
+    def _check_fused(self, name: str, m: nn.Linear, out: torch.Tensor) -> None:
+        stats = m.__dict__.pop("_sdc_stats", None)
+        if stats is None:
+            return
+        if isinstance(stats, str):  # compared inside the matmul kernel already
+            self._res_dirty = True
+            if not self.deferred:
+                self.flush()
+            return
+        # store check on: one small finalize launch folds this layer's checks into
+        # self._res (raw ratios in fp32 noise units). Thresholds apply in flush().
+        from .triton_abft import finalize
+        part, exp, bound, outpart = stats
+        if part is None:
+            return
+        if self._res is None:
+            self._res = torch.zeros(len(self._slots), device=part.device, dtype=torch.float32)
+        st = self.state[name]
+        y2d = out.detach().reshape(-1, m.out_features) if outpart is not None else None
+        finalize(part, exp, bound, st["bsum"], st["babs"], m.in_features, m.out_features, y2d, outpart,
+                 self._res, self._slots[name], self._slots[name + "#store"])
+        self._res_dirty = True
+        if not self.deferred:
+            self.flush()
+
+    # ------------------------------------------------------------------ common
+    def _queue(self, key: str, det: str, r: torch.Tensor) -> None:
+        if self.calibrating:
+            r = torch.where(torch.isfinite(r), r, torch.zeros_like(r))
+        self._pending.append(("cal" if self.calibrating else "chk", key, det, r))
+        if not self.deferred:
+            self.flush()
+
+    @torch.no_grad()
+    def flush(self) -> None:
+        """Read all pending results with one device sync and log any mismatches."""
+        if self._res_dirty:
+            vals = self._res.tolist()  # the one sync
+            self._res.zero_()
+            self._res_dirty = False
+            for key, i in self._slots.items():
+                v = vals[i]
+                if v == 0.0:
+                    continue  # layer did not run, or an exact match
+                if self.calibrating:
+                    if math.isfinite(v):
+                        self._max_ratio[key] = max(self._max_ratio.get(key, 0.0), v)
+                    continue
+                tol = self.layer_tau.get(key, self.tau)
+                if not v <= tol:  # also true for NaN
+                    det = self.name + ("_store" if key.endswith("#store") else "")
+                    self.log.add(Event(det, key.split("#")[0], f"checksum mismatch, {v / tol:.1f}x tolerance"))
+        if not self._pending:
+            return
+        vals = torch.stack([r.float() for *_, r in self._pending]).tolist()
+        for (mode, key, det, _), v in zip(self._pending, vals):
+            if mode == "cal":
+                self._max_ratio[key] = max(self._max_ratio.get(key, 0.0), v)
+            elif not v <= 1.0:  # also true for NaN
+                self.log.add(Event(det, key.split("#")[0], f"checksum mismatch, {v:.1f}x tolerance"))
+        self._pending.clear()
+
+    def remove(self) -> None:
+        for h in self.handles:
+            h.remove()
+        self.handles = []
+        for m in self._mods.values():
+            m.__dict__.pop("forward", None)
+            m.__dict__.pop("_sdc_stats", None)
+        self._mods = {}
+        self._slots = {}
+        self._res = None
+        self._res_dirty = False
+
+
+class WeightFingerprint:
+    """Exact hash of all parameter bytes. Any flipped weight bit changes it."""
+
+    def __init__(self, model: nn.Module) -> None:
+        self.model = model
+        self.reference = self.compute()
+
+    @torch.no_grad()
+    def compute(self) -> str:
+        h = hashlib.blake2b(digest_size=16)
+        for name, p in self.model.named_parameters():
+            h.update(name.encode())
+            h.update(p.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        return h.hexdigest()
+
+    def check(self, log: EventLog) -> bool:
+        ok = self.compute() == self.reference
+        if not ok:
+            log.add(Event("fingerprint", "*", "parameter bytes changed"))
+        return ok
+
+    def refresh(self) -> None:
+        self.reference = self.compute()
+
+
+class CanaryCheck:
+    """Known-answer test: a fixed input must reproduce the recorded output."""
+
+    def __init__(self, model: nn.Module, canary_input, rtol: float = 0.0, atol: float = 0.0) -> None:
+        self.model = model
+        self.inp = canary_input
+        self.rtol, self.atol = rtol, atol
+        with torch.no_grad():
+            self.golden = model(canary_input).detach().clone()
+
+    def check(self, log: EventLog) -> bool:
+        with torch.no_grad():
+            out = self.model(self.inp)
+        ok = bool(torch.isfinite(out).all()) and torch.allclose(out, self.golden, rtol=self.rtol, atol=self.atol)
+        if not ok:
+            log.add(Event("canary", "*", "known-answer output changed"))
+        return ok
+
+
+class ActivationStats:
+    """Flags layer outputs whose max-abs value is far outside its running range.
+
+    Learns per-layer mean and std of log(max|y|) during a warm-up on clean data,
+    then flags values more than z standard deviations away, or non-finite values.
+    """
+
+    def __init__(self, model: nn.Module, log: EventLog, z: float = 8.0, deferred: Optional[bool] = None) -> None:
+        self.log, self.z = log, z
+        if deferred is None:
+            deferred = any(p.is_cuda for p in model.parameters())
+        self.deferred = deferred
+        self._pending = []
+        self.stats = {}
+        self.learning = True
+        self.handles = []
+        for name, m in model.named_modules():
+            if isinstance(m, nn.Linear):
+                self.handles.append(m.register_forward_hook(
+                    lambda mod, inp, out, name=name: self._obs(name, out)))
+
+    @torch.no_grad()
+    def _obs(self, name: str, y: torch.Tensor) -> None:
+        if not self.learning:
+            # log of max|y|; NaN if any value is non-finite (amax propagates NaN, inf stays inf)
+            v = torch.log(y.detach().abs().amax().float() + 1e-30)
+            self._pending.append((name, v))
+            if not self.deferred:
+                self.flush()
+            return
+        if not bool(torch.isfinite(y).all()):
+            return
+        v = math.log(y.abs().max().item() + 1e-30)
+        n, mean, m2 = self.stats.get(name, (0, 0.0, 0.0))
+        n += 1
+        d = v - mean
+        mean += d / n
+        m2 += d * (v - mean)
+        self.stats[name] = (n, mean, m2)
+
+    @torch.no_grad()
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        vals = torch.stack([v for _, v in self._pending]).tolist()
+        for (name, _), v in zip(self._pending, vals):
+            if not math.isfinite(v):
+                self.log.add(Event("actstats", name, "non-finite output"))
+                continue
+            n, mean, m2 = self.stats.get(name, (0, 0.0, 0.0))
+            std = math.sqrt(m2 / max(n - 1, 1)) + 0.05
+            if abs(v - mean) / std > self.z:
+                self.log.add(Event("actstats", name, f"max|y| outlier ({(v - mean) / std:+.1f} sd)"))
+        self._pending.clear()
+
+    def freeze(self) -> None:
+        self.learning = False
+
+    def remove(self) -> None:
+        for h in self.handles:
+            h.remove()

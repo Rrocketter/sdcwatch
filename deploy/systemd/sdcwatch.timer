@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the sdcwatch GPU health check daily
+
+[Timer]
+OnCalendar=*-*-* 04:17:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

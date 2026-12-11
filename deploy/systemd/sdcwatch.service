@@ -1,0 +1,14 @@
+# Bare-metal or VM nodes without Kubernetes.
+# Install: copy both files to /etc/systemd/system/, then
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sdcwatch.timer
+# Results: journalctl -u sdcwatch.service
+[Unit]
+Description=sdcwatch GPU health check
+
+[Service]
+Type=oneshot
+# A normal user is enough. The check needs GPU access, not root.
+User=sdcwatch
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/bin/env sdcwatch check --seconds 180 --json /var/tmp/sdcwatch-last.json

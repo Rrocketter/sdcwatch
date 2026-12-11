@@ -1,0 +1,48 @@
+"""Triton backend: the fused kernel that checks the fp32 accumulator.
+
+The health check uses one fixed tile configuration on every GPU (no autotuning).
+Two GPUs of the same model then run the exact same sequence of floating point
+operations, so a healthy pair produces bit-identical outputs. That is what makes
+the cross-GPU vote in healthcheck.py possible.
+"""
+from __future__ import annotations
+
+from typing import List, Optional, Tuple
+
+import torch
+
+from .. import triton_abft as ta
+from .base import Backend, DeviceInfo, InjectedFault
+
+# Fits every NVIDIA GPU from Ampere on, in bf16, fp16 and fp32.
+CHECK_CONFIG = ta.KernelConfig(64, 64, 32, 8, 4, 3)
+
+
+class TritonBackend(Backend):
+    name = "triton"
+
+    def devices(self) -> List[DeviceInfo]:
+        if ta.INTERPRET:  # CPU development mode, very slow
+            return [DeviceInfo(0, "CPU (Triton interpreter)", torch.device("cpu"))] if ta.HAVE_TRITON else []
+        if not (ta.HAVE_TRITON and torch.cuda.is_available()):
+            return []
+        return [DeviceInfo(i, torch.cuda.get_device_name(i), torch.device("cuda", i))
+                for i in range(torch.cuda.device_count())]
+
+    @torch.no_grad()
+    def prepare(self, w: torch.Tensor) -> object:
+        c, cabs = ta.column_sums(w)
+        res = torch.zeros(1, device=w.device, dtype=torch.float32)
+        zero = torch.zeros(1, device=w.device, dtype=torch.float32)
+        return c, cabs, res, zero
+
+    @torch.no_grad()
+    def checked_matmul(self, x: torch.Tensor, w: torch.Tensor, state: object,
+                       fault: Optional[InjectedFault] = None) -> Tuple[torch.Tensor, float]:
+        c, cabs, res, zero = state
+        acc_fault = ta.AccFault(fault.row, fault.col, fault.bit, 1.0) if fault is not None else None
+        cfg = ta.INTERPRET_CONFIG if ta.INTERPRET else CHECK_CONFIG
+        res.zero_()
+        y, *_ = ta.abft_linear(x, w, None, c, cabs, fault=acc_fault, config=cfg,
+                               res=res, slot=0, bsum=zero, babs=zero)
+        return y, float(res.item())

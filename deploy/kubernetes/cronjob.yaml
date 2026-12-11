@@ -1,0 +1,48 @@
+# Run the sdcwatch health check once a day at the lowest priority.
+#
+# The PriorityClass below has a very low value, so any real job that needs the
+# GPUs preempts the check. preemptionPolicy: Never means the check itself never
+# evicts anything to get scheduled.
+#
+# Set nvidia.com/gpu to the number of GPUs per node so one pod covers a whole
+# node (the cross-GPU vote needs the GPUs together). To cover every node, run
+# one CronJob per node pool, or use a tool that fans jobs out per node.
+#
+# Exit code 1 means a GPU failed. Alert on failed Jobs, or read the pod logs.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: sdcwatch-low
+value: -1000
+preemptionPolicy: Never
+globalDefault: false
+description: "Background GPU health checks. Yields to all real workloads."
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sdcwatch-check
+spec:
+  schedule: "17 4 * * *"          # daily at 04:17
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 10
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          priorityClassName: sdcwatch-low
+          restartPolicy: Never
+          containers:
+            - name: sdcwatch
+              # Pin this to the PyTorch image you already use on the cluster.
+              image: pytorch/pytorch:latest
+              command: ["/bin/sh", "-c"]
+              args:
+                - pip install --quiet git+https://github.com/Rrocketter/sdcwatch && sdcwatch check --seconds 180
+              resources:
+                limits:
+                  nvidia.com/gpu: 8
+              securityContext:
+                allowPrivilegeEscalation: false

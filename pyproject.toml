@@ -1,0 +1,40 @@
+[project]
+name = "sdcwatch"
+version = "0.1.0"
+description = "Find GPUs that compute wrong answers silently: a few-minute health check plus in-run detection for PyTorch"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Rahul Gupta" }]
+keywords = ["gpu", "silent data corruption", "sdc", "reliability", "abft", "triton", "pytorch"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: System Administrators",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Hardware",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["torch>=2.1", "numpy"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+sdcwatch = "sdcwatch.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Rrocketter/sdcwatch"
+Issues = "https://github.com/Rrocketter/sdcwatch/issues"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["sdcwatch*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
