@@ -134,6 +134,28 @@ def _run_device(backend: Backend, dev: DeviceInfo, patterns, deadline: float, th
         result.error = f"{type(e).__name__}: {e}"
 
 
+def _warmup(backend: Backend, devs: List[DeviceInfo], pattern) -> Dict[int, str]:
+    """Run one checked matmul per device, one device at a time, before the timed run.
+
+    The first call on each GPU compiles the Triton kernel. Doing that from several
+    threads at once can race in Triton's compile cache, so it happens here, in
+    order, on the main thread. It also keeps compile time out of the time budget.
+    Returns the devices that failed, with the error.
+    """
+    errors: Dict[int, str] = {}
+    x, w = pattern
+    for d in devs:
+        try:
+            if d.torch_device.type == "cuda":
+                torch.cuda.set_device(d.torch_device)
+            xd, wd = x.to(d.torch_device), w.to(d.torch_device)
+            backend.checked_matmul(xd, wd, backend.prepare(wd))
+            backend.synchronize(d.torch_device)
+        except Exception as e:
+            errors[d.index] = f"{type(e).__name__}: {e}"
+    return errors
+
+
 def _cross_device_vote(results: List[DeviceResult]) -> None:
     by_model: Dict[str, List[DeviceResult]] = defaultdict(list)
     for r in results:
@@ -175,12 +197,16 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     if be.name == "triton" and devs[0].torch_device.type == "cpu":
         size = min(size, 128)  # Triton interpreter: correctness only
     patterns = _patterns(size, DTYPES[dtype])
+    results = [DeviceResult(d.index, d.name) for d in devs]
+    warm_errors = _warmup(be, devs, patterns[0])
     started = time.time()
     deadline = started + seconds
-    results = [DeviceResult(d.index, d.name) for d in devs]
     threads = [threading.Thread(target=_run_device,
                                 args=(be, d, patterns, deadline, threshold, inject_on == d.index, size, r))
-               for d, r in zip(devs, results)]
+               for d, r in zip(devs, results) if d.index not in warm_errors]
+    for r in results:
+        if r.index in warm_errors:
+            r.error = warm_errors[r.index]
     for t in threads:
         t.start()
     for t in threads:

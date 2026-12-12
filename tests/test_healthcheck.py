@@ -122,3 +122,21 @@ def test_telemetry_is_off_by_default_and_payload_is_anonymous(monkeypatch, tmp_p
     assert platform.node() not in text or platform.node() in ("", "localhost")
     msg = telemetry.share(rep)  # no URL set: prints instead of sending
     assert "no server is set" in msg
+
+
+def test_warmup_reports_a_device_that_fails_and_keeps_the_others():
+    from sdcwatch.backends import DeviceInfo
+    from sdcwatch.healthcheck import _patterns, _warmup
+
+    class Flaky(TorchBackend):
+        def checked_matmul(self, x, w, state, fault=None):
+            if getattr(self, "calls", 0) == 1:
+                raise RuntimeError("compile failed")
+            self.calls = getattr(self, "calls", 0) + 1
+            return super().checked_matmul(x, w, state, fault)
+
+    be = Flaky("cpu")
+    cpu = torch.device("cpu")
+    devs = [DeviceInfo(0, "CPU", cpu), DeviceInfo(1, "CPU", cpu)]
+    errors = _warmup(be, devs, _patterns(32, torch.float32)[0])
+    assert list(errors) == [1] and "compile failed" in errors[1]

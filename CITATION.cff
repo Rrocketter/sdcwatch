@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use sdcwatch, please cite it as below."
+title: "sdcwatch: detecting silent data corruption on GPUs"
+type: software
+authors:
+  - family-names: Gupta
+    given-names: Rahul
+version: 0.1.0
+date-released: 2026-12-11
+license: Apache-2.0
+repository-code: "https://github.com/Rrocketter/sdcwatch"
+abstract: >-
+  An open source health check and PyTorch library that finds GPUs which
+  return wrong results without raising an error. It checks matrix multiplies
+  with algorithm-based fault tolerance (ABFT) on the fp32 accumulator inside a
+  fused Triton kernel, tests that results repeat bit for bit, and compares
+  GPUs of the same model to name a faulty one.
+keywords:
+  - silent data corruption
+  - GPU reliability
+  - algorithm-based fault tolerance
+  - Triton
+  - PyTorch

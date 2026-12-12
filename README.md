@@ -1,5 +1,9 @@
 # sdcwatch
 
+[![tests](https://github.com/Rrocketter/sdcwatch/actions/workflows/ci.yml/badge.svg)](https://github.com/Rrocketter/sdcwatch/actions/workflows/ci.yml)
+[![license: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+
 **Find GPUs that give wrong answers without telling anyone.**
 
 Sometimes a GPU does the math wrong and nothing crashes. No error message, no warning in the logs. A training run keeps going on bad numbers, or a model in production slowly gets worse, and nobody knows why. This is called **silent data corruption (SDC)**.
@@ -190,10 +194,15 @@ This prints a short anonymous summary (GPU model, pass or fail, software version
 
 - [docs/DESIGN.md](docs/DESIGN.md): the design decisions and their tradeoffs
 - [CONTRIBUTING.md](CONTRIBUTING.md): run the tests, or add support for new hardware
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version
 - [Silent Data Corruptions at Scale](https://arxiv.org/abs/2102.11245) (Meta, 2021)
 - [Detecting silent data corruptions in the wild](https://arxiv.org/abs/2203.08989) (Meta, 2022)
 - [Cores that don't count](https://doi.org/10.1145/3458336.3465297) (Google, HotOS 2021)
 - Huang and Abraham, "Algorithm-Based Fault Tolerance for Matrix Operations" (IEEE Transactions on Computers, 1984), the original ABFT paper
+
+## Citing sdcwatch
+
+If you use sdcwatch in research, please cite it. GitHub shows a ready citation under "Cite this repository" on the right side of the repo page, from [CITATION.cff](CITATION.cff).
 
 ## License
 
