@@ -63,6 +63,8 @@ def build_payload(rep: Report) -> dict:
         "size": rep.size,
         "seconds_budget": rep.seconds_budget,
         "threshold": rep.threshold,
+        "threshold_source": rep.threshold_source,
+        "clean_noise": rep.clean_noise,
         "self_test": rep.injected_on is not None,
         "software": dict(rep.host),
         "devices": [{

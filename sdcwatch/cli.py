@@ -17,7 +17,8 @@ def _add_check_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--backend", choices=["auto", "triton", "torch"], default="auto")
     p.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None, help="device type (default: auto)")
     p.add_argument("--gpus", default=None, help="comma-separated GPU indices to check (default: all visible)")
-    p.add_argument("--threshold", type=float, default=8.0, help="checksum limit in fp32 noise units (default 8)")
+    p.add_argument("--threshold", type=float, default=None,
+                   help="checksum limit in fp32 noise units (default: 64x the clean noise measured at the start, at most 8)")
     p.add_argument("--json", metavar="PATH", default=None, help="also write the full report as JSON")
 
 
@@ -74,10 +75,19 @@ def main(argv=None) -> int:
             if args.seconds == 120.0 and not args.quick:
                 args.quick = True
             rep = _run(args, inject_on=target)
-            caught = [d for d in rep.devices if d.status == "fail"]
-            if [d.index for d in caught] == [target]:
-                print("\nSelf-test PASSED: the flipped bit was caught on the right device, and nothing else was flagged.")
+            flagged = [d.index for d in rep.devices if d.status == "fail"]
+            hit = next((d for d in rep.devices if d.index == target), None)
+            by_checksum = hit is not None and hit.checksum_failures > 0
+            by_repeat = hit is not None and hit.repeat_mismatches > 0
+            if flagged == [target] and by_checksum:
+                tests = "checksum" + (" and repeat test" if by_repeat else "")
+                print(f"\nSelf-test PASSED: the flipped bit was caught by the {tests} on device {target}, "
+                      "and no other device was flagged.")
                 return 0
+            if flagged == [target]:
+                print(f"\nSelf-test FAILED: device {target} was flagged, but the checksum missed the flipped bit "
+                      "(only the repeat test caught it). Please report this with the output above.")
+                return 1
             print("\nSelf-test FAILED: the check did not flag exactly the corrupted device.")
             return 1
 

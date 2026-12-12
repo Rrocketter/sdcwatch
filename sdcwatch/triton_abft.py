@@ -30,6 +30,11 @@ from typing import Optional, Tuple
 
 import torch
 
+# Pin Triton's floating point fusion (FMA) so results stay the same across Triton
+# versions: 3.10 changes the default. The cross-GPU vote and the repeat test need
+# identical bits, and the checksum noise was measured with fusion on.
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
 try:
     import triton
     import triton.language as tl

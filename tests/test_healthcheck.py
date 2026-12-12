@@ -113,7 +113,8 @@ def test_telemetry_is_off_by_default_and_payload_is_anonymous(monkeypatch, tmp_p
     rep = run_check(seconds=0.2, size=32, dtype="fp32", backend="torch", device_type="cpu")
     p = telemetry.build_payload(rep)
     assert set(p) == {"schema", "install_id", "sdcwatch_version", "backend", "dtype", "size",
-                      "seconds_budget", "threshold", "self_test", "software", "devices"}
+                      "seconds_budget", "threshold", "threshold_source", "clean_noise", "self_test",
+                      "software", "devices"}
     assert p["install_id"] == telemetry.install_id()  # stable across calls
     text = json.dumps(p)
     import platform
@@ -138,5 +139,34 @@ def test_warmup_reports_a_device_that_fails_and_keeps_the_others():
     be = Flaky("cpu")
     cpu = torch.device("cpu")
     devs = [DeviceInfo(0, "CPU", cpu), DeviceInfo(1, "CPU", cpu)]
-    errors = _warmup(be, devs, _patterns(32, torch.float32)[0])
+    errors, noise = _warmup(be, devs, _patterns(32, torch.float32)[:1])
     assert list(errors) == [1] and "compile failed" in errors[1]
+    assert list(noise) == [0] and noise[0] < 1.0
+
+
+def test_calibrated_limit_uses_the_median_device_and_stays_in_bounds():
+    from sdcwatch.healthcheck import MAX_THRESHOLD, MIN_THRESHOLD, _calibrate
+    assert _calibrate({0: 1e-3, 1: 2e-3, 2: 5.0}) == pytest.approx(64 * 2e-3)  # one bad GPU does not loosen it
+    assert _calibrate({0: 0.0}) == MIN_THRESHOLD
+    assert _calibrate({0: 1.0}) == MAX_THRESHOLD
+    assert _calibrate({}) == MAX_THRESHOLD
+
+
+def test_checksum_catches_the_flip_at_large_size():
+    """At large sizes the noise estimate is loose, so a fixed limit of 8 missed this
+    flip on real GPUs (2048 x 2048, worst ratio 1.4). The calibrated limit must catch it."""
+    rep = run_check(seconds=0.2, size=1024, dtype="fp32", backend="torch", device_type="cpu", inject_on=0)
+    d = rep.devices[0]
+    assert rep.threshold_source == "calibrated" and rep.threshold < 8
+    assert d.checksum_failures == 1, format_report(rep)
+    clean = run_check(seconds=0.2, size=1024, dtype="fp32", backend="torch", device_type="cpu")
+    assert clean.ok, format_report(clean)
+
+
+def test_selftest_requires_the_checksum_to_catch_the_flip(capsys):
+    assert main(["selftest", "--backend", "torch", "--device", "cpu", "--seconds", "0.3", "--size", "64"]) == 0
+    assert "caught by the checksum" in capsys.readouterr().out
+    # with a limit too loose to ever fire, only the repeat test sees the flip: that must fail
+    assert main(["selftest", "--backend", "torch", "--device", "cpu", "--seconds", "0.3", "--size", "64",
+                 "--threshold", "1e30"]) == 1
+    assert "checksum missed" in capsys.readouterr().out

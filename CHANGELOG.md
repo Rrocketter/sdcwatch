@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1 (2026-12-12)
+
+First run on real GPUs (3x RTX A4000): all 62 tests passed, and a 2 minute check passed on all three GPUs with no false alarms and bit-identical results across GPUs. It also found a bug, fixed here.
+
+- Fixed: the health check used a fixed checksum limit of 8. At 2048 x 2048 the noise estimate is so loose that a flipped bit scored only 1.4, so the checksum missed it (the repeat test still caught it). The limit is now set at the start of each run to 64x the clean noise of the median GPU, at most 8. On the A4000s that is about 0.06, and the same flip scores about 25x over it.
+- Fixed: `sdcwatch selftest` passed if any test caught the flip. It now passes only if the checksum catches it.
+- The report and the shared summary now include the clean noise and how the limit was set. `--threshold` still sets a fixed limit.
+- Triton's floating point fusion is pinned on, so results do not change when Triton 3.10 changes its default. This also silences Triton's warning.
+
 ## 0.1.0 (2026-12-11)
 
 First public release.

@@ -32,6 +32,9 @@ from .backends import Backend, DeviceInfo, InjectedFault, get_backend
 
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 N_PATTERNS = 4
+CALIBRATION_MARGIN = 64.0   # limit = this x the clean checksum noise measured at the start
+MAX_THRESHOLD = 8.0         # never looser than this
+MIN_THRESHOLD = 1e-4        # if clean runs are exact, still allow fp32 noise
 
 
 @dataclass
@@ -62,6 +65,8 @@ class Report:
     host: Dict[str, str]
     devices: List[DeviceResult]
     injected_on: Optional[int] = None
+    clean_noise: Optional[float] = None
+    threshold_source: str = "fixed"
 
     @property
     def ok(self) -> bool:
@@ -134,26 +139,52 @@ def _run_device(backend: Backend, dev: DeviceInfo, patterns, deadline: float, th
         result.error = f"{type(e).__name__}: {e}"
 
 
-def _warmup(backend: Backend, devs: List[DeviceInfo], pattern) -> Dict[int, str]:
-    """Run one checked matmul per device, one device at a time, before the timed run.
+def _warmup(backend: Backend, devs: List[DeviceInfo], patterns) -> tuple:
+    """Run every pattern once per device, one device at a time, before the timed run.
 
-    The first call on each GPU compiles the Triton kernel. Doing that from several
-    threads at once can race in Triton's compile cache, so it happens here, in
-    order, on the main thread. It also keeps compile time out of the time budget.
-    Returns the devices that failed, with the error.
+    Two jobs:
+    1. The first call on each GPU compiles the Triton kernel. Doing that from
+       several threads at once can race in Triton's compile cache, so it happens
+       here, in order, on the main thread, and outside the time budget.
+    2. It measures the clean checksum noise. The kernel config is fixed, so a
+       healthy GPU gives the exact same ratio for a pattern on every run, and the
+       noise measured here is the noise for the whole check.
+
+    Returns (errors, noise): devices that failed with the error, and each
+    device's worst clean ratio.
     """
     errors: Dict[int, str] = {}
-    x, w = pattern
+    noise: Dict[int, float] = {}
     for d in devs:
         try:
             if d.torch_device.type == "cuda":
                 torch.cuda.set_device(d.torch_device)
-            xd, wd = x.to(d.torch_device), w.to(d.torch_device)
-            backend.checked_matmul(xd, wd, backend.prepare(wd))
+            worst = 0.0
+            for x, w in patterns:
+                xd, wd = x.to(d.torch_device), w.to(d.torch_device)
+                _, ratio = backend.checked_matmul(xd, wd, backend.prepare(wd))
+                worst = max(worst, ratio) if ratio == ratio else float("inf")
             backend.synchronize(d.torch_device)
+            noise[d.index] = worst
         except Exception as e:
             errors[d.index] = f"{type(e).__name__}: {e}"
-    return errors
+    return errors, noise
+
+
+def _calibrate(noise: Dict[int, float]) -> float:
+    """Checksum limit from the clean noise of all devices.
+
+    Uses the median device, so one faulty GPU cannot loosen the limit for the
+    others. The noise estimate in the kernel grows with matrix size much faster
+    than the real rounding error does, so a fixed limit that is safe for small
+    matrices misses real faults at size 2048. A limit tied to the measured noise
+    works at any size.
+    """
+    finite = sorted(v for v in noise.values() if v == v and v != float("inf"))
+    if not finite:
+        return MAX_THRESHOLD
+    median = finite[len(finite) // 2]
+    return min(MAX_THRESHOLD, max(MIN_THRESHOLD, CALIBRATION_MARGIN * median))
 
 
 def _cross_device_vote(results: List[DeviceResult]) -> None:
@@ -183,9 +214,13 @@ def _cross_device_vote(results: List[DeviceResult]) -> None:
 
 def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "bf16",
               backend: str = "auto", device_type: Optional[str] = None,
-              devices: Optional[List[int]] = None, threshold: float = 8.0,
+              devices: Optional[List[int]] = None, threshold: Optional[float] = None,
               inject_on: Optional[int] = None) -> Report:
-    """Run the health check on every visible device (or the listed ones)."""
+    """Run the health check on every visible device (or the listed ones).
+
+    threshold: checksum limit in fp32 noise units. None (default) sets it from
+    the clean noise measured at the start (64x the median device, at most 8).
+    """
     be = get_backend(backend, device_type)
     devs = be.devices()
     if devices is not None:
@@ -198,7 +233,11 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         size = min(size, 128)  # Triton interpreter: correctness only
     patterns = _patterns(size, DTYPES[dtype])
     results = [DeviceResult(d.index, d.name) for d in devs]
-    warm_errors = _warmup(be, devs, patterns[0])
+    warm_errors, noise = _warmup(be, devs, patterns)
+    source = "fixed"
+    if threshold is None:
+        threshold, source = _calibrate(noise), "calibrated"
+    clean_noise = sorted(noise.values())[len(noise) // 2] if noise else None
     started = time.time()
     deadline = started + seconds
     threads = [threading.Thread(target=_run_device,
@@ -217,7 +256,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
             r.reasons.append(f"error: {r.error}")
         if r.checksum_failures:
             r.reasons.append(f"checksum mismatch on {r.checksum_failures} of {r.iterations} runs "
-                             f"(worst {r.max_ratio:.3g}x noise, limit {threshold:g}x)")
+                             f"(worst {r.max_ratio:.3g}x noise, limit {threshold:.3g}x)")
         if r.repeat_mismatches:
             r.reasons.append(f"same inputs gave different outputs on {r.repeat_mismatches} runs")
     _cross_device_vote(results)
@@ -233,7 +272,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         pass
     if torch.cuda.is_available():
         host["cuda"] = str(torch.version.cuda)
-    return Report(__version__, be.name, dtype, size, seconds, threshold, started, host, results, inject_on)
+    return Report(__version__, be.name, dtype, size, seconds, threshold, started, host, results, inject_on,
+                  clean_noise, source)
 
 
 def format_report(rep: Report) -> str:
@@ -245,8 +285,10 @@ def format_report(rep: Report) -> str:
                      f"{d.max_ratio:>12.3g}  {d.status.upper()}")
         for reason in d.reasons:
             lines.append(f"     - {reason}")
+    how = (f"set to {CALIBRATION_MARGIN:g}x the clean noise measured at the start ({rep.clean_noise:.3g})"
+           if rep.threshold_source == "calibrated" and rep.clean_noise is not None else "set by --threshold")
     lines += ["", "Worst ratio is the largest checksum error seen, in units of fp32 rounding noise. "
-              f"Clean runs stay below 1. The limit is {rep.threshold:g}."]
+              f"The limit is {rep.threshold:.3g}, {how}."]
     if rep.injected_on is not None:
         lines.append(f"Self-test: one bit was flipped on purpose on device {rep.injected_on}.")
     lines.append("")

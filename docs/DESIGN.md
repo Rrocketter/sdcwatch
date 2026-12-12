@@ -28,7 +28,7 @@ Details that matter for correctness: a `debug_barrier` before the counter increm
 
 The textbook error bound for floating point sums is about 1,000x looser than the real clean error. Using it means missing most faults. So the monitor runs some clean batches first, records the worst ratio per layer, and sets each layer's limit to 8x that. Across every benchmark so far this gave zero false alarms on 100 clean runs. Proving that over 10,000+ runs is still on the to-do list, and it matters more than any recall number: a tool that flags healthy GPUs gets uninstalled.
 
-The health check does not calibrate. It uses a fixed limit of 8 in fp32 noise units, because clean ratios in the kernel stay below 0.5 in every test.
+The health check calibrates too, at the start of each run. Version 0.1.0 used a fixed limit of 8 instead, because clean ratios stayed below 0.5 in every test. The first run on real GPUs showed why that was wrong: the noise estimate grows with matrix size much faster than the real rounding error, so at 2048 x 2048 a flipped bit that zeroed one output scored only 1.4, while clean runs scored 0.00087. The repeat test caught the flip, but the checksum did not. Now each GPU runs every test pattern once before the timed run, the limit is set to 64x the clean noise of the median GPU (so one faulty GPU cannot loosen it), and it is never above 8. This works because the kernel config is fixed: a healthy GPU gives the exact same ratio for a pattern on every run. `sdcwatch selftest` now passes only if the checksum itself catches the flipped bit.
 
 ## 5. Fixed kernel config in the health check
 

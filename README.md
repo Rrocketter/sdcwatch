@@ -74,16 +74,16 @@ flowchart LR
 
 ### Example output
 
-This is the self-test on a laptop CPU. One bit was flipped on purpose in one run out of 5,872, and two tests caught it:
+A 2 minute check on three RTX A4000 GPUs. About 396,000 checked multiplies, all three GPUs agreed bit for bit, and nothing was flagged:
 
 ```
 Dev  Model                           Runs  TFLOP/s  Worst ratio  Result
-0    CPU                             5872     0.04          204  FAIL
-     - checksum mismatch on 1 of 5872 runs (worst 204x noise, limit 8x)
-     - same inputs gave different outputs on 1 runs
+0    NVIDIA RTX A4000              131646    18.85      0.00087  PASS
+1    NVIDIA RTX A4000              132394    18.96      0.00087  PASS
+2    NVIDIA RTX A4000              132334    18.95      0.00087  PASS
 ```
 
-"Worst ratio" is how far off the worst total was, compared to normal rounding noise. Healthy hardware stays below 1. Anything above 8 fails.
+"Worst ratio" is how far off the worst total was, in units of normal rounding noise. At the start, the check measures what a clean run looks like on your GPUs and sets the limit to 64 times that (never more than 8). On these GPUs the limit was about 0.06. A single flipped bit inside the multiply scores well above it.
 
 The command exits with `0` if every GPU passes, `1` if any fails, and `2` if it could not run. That makes it easy to plug into a scheduler or a node health script.
 
