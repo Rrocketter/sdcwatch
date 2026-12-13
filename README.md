@@ -2,6 +2,7 @@
 
 [![tests](https://github.com/Rrocketter/sdcwatch/actions/workflows/ci.yml/badge.svg)](https://github.com/Rrocketter/sdcwatch/actions/workflows/ci.yml)
 [![license: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/sdcwatch.svg)](https://pypi.org/project/sdcwatch/)
 [![python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
 **Find GPUs that give wrong answers without telling anyone.**
@@ -13,7 +14,7 @@ It is rare for any one chip, but common across a big cluster. Meta and Google ha
 sdcwatch is a free, open source check you can run on your own GPUs in a few minutes.
 
 ```bash
-pip install git+https://github.com/Rrocketter/sdcwatch
+pip install sdcwatch
 sdcwatch selftest --quick   # breaks one result on purpose and shows that it gets caught
 sdcwatch check              # 2 minute check of every GPU on this machine
 ```

@@ -40,7 +40,7 @@ spec:
               image: pytorch/pytorch:latest
               command: ["/bin/sh", "-c"]
               args:
-                - pip install --quiet git+https://github.com/Rrocketter/sdcwatch && sdcwatch check --seconds 180
+                - pip install --quiet sdcwatch && sdcwatch check --seconds 180
               resources:
                 limits:
                   nvidia.com/gpu: 8
