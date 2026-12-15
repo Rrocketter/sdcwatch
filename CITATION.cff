@@ -5,8 +5,8 @@ type: software
 authors:
   - family-names: Gupta
     given-names: Rahul
-version: 0.2.0
-date-released: 2026-12-14
+version: 0.3.0
+date-released: 2026-12-15
 license: Apache-2.0
 repository-code: "https://github.com/Rrocketter/sdcwatch"
 abstract: >-

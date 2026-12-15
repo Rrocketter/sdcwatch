@@ -90,3 +90,34 @@ Batching alone made one GPU faster (30 TFLOP/s against 24.5 on an RTX A4000) but
 Temperature, clocks and power help explain a failure: a GPU that fails only when hot, or that throttles. They are read through NVML (the `nvidia-ml-py` package), which is optional. Without it, on ROCm, on Apple GPUs and on CPUs, the check runs the same and the report says why there are no readings. The main process samples about once a second while the GPU workers run, so NVML calls never sit in the checked loop. NVML numbers GPUs across the whole machine and ignores `CUDA_VISIBLE_DEVICES`, so GPUs are matched by UUID, then by PCI bus ID.
 
 The readings go into the local report and its JSON. They are not in the shared summary. Temperature and power can say something about a site's cooling and power setup, and the summary should hold only what is needed to count failures.
+
+## 15. Launch the compiled kernel directly
+
+In 0.2.0 the fused monitor cost about 18% of a TinyGPT medium forward pass in bf16, and the GPU was not the reason: its busy time with the check was no higher than without. The cost was host time. Triton's Python launch path binds the arguments and works out which compiled variant to use on every call, about 125 us per launch on a 2.2 GHz Xeon, and a forward hook on every Linear added torch's slow hook path on top.
+
+Since 0.3.0, after the first call for a given set of shapes, dtypes, flags and tile config, the monitor keeps Triton's compiled kernel and launches it directly. The cache key holds everything Triton specializes on: pointer dtypes and 16-byte alignment, integers equal to 1 or divisible by 16, and whether an offset needs 64 bits. The bookkeeping moved into the patched forward, so there is no hook on the in-kernel path, and the per-layer kernel arguments are built once. Host time per launch fell to about 80 us. A test checks that the direct launch and Triton's own dispatch give the same bits; `SDCWATCH_FAST_LAUNCH=0` turns the direct launch off. The direct launch is only tried on NVIDIA GPUs.
+
+## 16. Check the backward pass with the same kernel
+
+A Linear layer's backward pass is two more matrix multiplies, so the same checksum covers it with no new kernel:
+
+- `dL/dx = dL/dy W` is `abft_linear(dL/dy, W^T)`. Its checksum vector is the row sums of W, stored with the forward checksums and updated by `refresh()`.
+- `dL/dW = dL/dy^T x` is `abft_linear(dL/dy^T, x^T)`. Its checksum vector is the row sums of x, computed in each backward pass, because x changes every step.
+
+Both use strided views, so nothing is copied. Each multiply has its own slot in the result buffer, so calibration, `flush()` and the events work as for the forward check. The bias gradient is a plain sum and is not checked. It is off by default (`check_backward=True`), because it is real GPU work: the checked multiplies are slower than cuBLAS on transposed operands, and the row sums of x are an extra pass over the activations.
+
+Building that sum was also the largest part of the forward check's own training cost. `column_sums()` copied each weight to fp32, then again for its absolute value, after every optimizer step. It now sums with `dtype=torch.float32` and uses `vector_norm(ord=1)`, which gives the same bits for a contiguous tensor with no copies, about 4x faster.
+
+## 17. Attention: sample and recompute, not a checksum
+
+Fused attention kernels never store the score matrix, so there is nowhere to put a checksum without writing our own attention kernel, and a slower kernel of our own would defeat the point. `AttentionCheck` instead recomputes one (batch, head) slice of each `scaled_dot_product_attention` call in fp32 with plain matmuls and softmax, and compares it with the fast kernel's output. The slice moves on with every call, so every head of a call site is covered after batch x heads calls. Limits are calibrated per call site (shape, dtype and causality), as for the monitor, and the results wait on the GPU until `flush()`.
+
+This is a sampled check: one call sees 1 / (batch x heads) of the output. A unit that is always wrong is found within one pass over the heads; a fault that comes and goes is found over many steps, not on the step it happens. The docs say so, because it is a weaker promise than the matmul checksum makes.
+
+## 18. Burn-in keeps its limits
+
+`sdcwatch burnin` runs check cycles back to back for hours, with matrix sizes taking turns. Each cycle is an ordinary `run_check`, so everything in sections 4 to 14 applies. The one change: the first clean cycle at each size sets the limits for that size, and every later cycle at that size reuses them (`run_check(limits=...)`). Otherwise a GPU that drifts as it heats up would re-calibrate itself a little looser every cycle. Limits are per size because the clean noise depends on the size.
+
+## 19. AMD through ROCm
+
+A ROCm build of PyTorch shows AMD GPUs as `cuda` devices and ships its own Triton, so the same kernel and the same code paths apply. What changes: tile configs for AMD wavefronts (64 lanes on Instinct GPUs, 32 on Radeon) and Triton's AMD pipeliner, fp32 always in IEEE math (Triton allows TF32 only on MI300 and refuses the setting on other AMD GPUs), and Triton's normal dispatch in place of the direct launch. None of this has run on AMD hardware yet, so it is marked experimental, and `scripts/run_v030_amd_check.sh` is the first test for anyone with an AMD machine.

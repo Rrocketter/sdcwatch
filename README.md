@@ -19,7 +19,7 @@ sdcwatch selftest --quick   # breaks one result on purpose and shows that it get
 sdcwatch check              # 2 minute check of every GPU on this machine
 ```
 
-> **Status: early.** Detection numbers below come from real runs on 3x RTX A4000. The `check` command is new and has only been tested on CPU so far. If you run it on real GPUs, please [share your results](#share-your-results).
+> **Status: early.** Every number below comes from real runs on 3x RTX A4000. sdcwatch has not yet run on a large fleet, and its AMD support has not yet run on AMD hardware. If you run it on your GPUs, please [share your results](#share-your-results).
 
 ## How it works
 
@@ -148,7 +148,40 @@ monitor.flush()
 print(log.events)                    # which layer, how far off
 ```
 
-For data-parallel training, `sdcwatch.distributed.ReplicaChecker` compares every GPU's copy of the weights after each step and names the one that drifted. Checking every layer of a real run currently costs about 20% speed in bf16. Cutting that is the next engineering goal.
+In training, call `monitor.refresh(model)` after each optimizer step, because the weights change on purpose. Two more checks are opt-in:
+
+```python
+from sdcwatch import AttentionCheck
+
+monitor = ABFTMonitor(model, log, fused=True, check_backward=True)   # also check both gradient matmuls
+attn = AttentionCheck(log)   # recompute one (batch, head) slice of every attention call in fp32
+...
+attn.flush()
+attn.remove()                # puts torch's attention function back
+```
+
+`AttentionCheck` is a sampled check: each call checks one slice, and the slice moves on with every call, so a GPU that is always wrong is found within one pass over the heads, and one that is wrong now and then is found over many steps. `every=4` checks one call in four. It works by wrapping `torch.nn.functional.scaled_dot_product_attention`, so it does not see code that imported that function by name before the check was attached, or the fused fast path of `nn.MultiheadAttention`. If `attn.checked` stays 0, it is not seeing your model's attention.
+
+What it costs, measured on an RTX A4000 in bf16 against plain PyTorch:
+
+| | TinyGPT medium | TinyGPT large |
+|---|---|---|
+| Inference, every Linear checked | 1.07x | 1.06x |
+| Training step, forward check | 1.08x | 1.06x |
+| Training step, forward and backward check | 1.44x | 1.16x |
+| Inference, `AttentionCheck` | 1.09x | 1.04x |
+
+The smaller model is more expensive to check because its layers are short enough that launch time matters. For data-parallel training, `sdcwatch.distributed.ReplicaChecker` compares every GPU's copy of the weights after each step and names the one that drifted.
+
+## Burn-in a new node
+
+Some faulty chips only fail when hot, or after hours of load. Before a new machine joins the cluster, run the check for hours:
+
+```bash
+sdcwatch burnin --hours 8 --jsonl burnin.jsonl
+```
+
+It runs back-to-back check cycles of every number format and input pattern, with the matrix size taking turns (1024, 2048, 4096) to vary memory and cache pressure. The limits are set on the first clean cycle at each size and then kept, so a GPU that drifts as it heats up cannot loosen them. Each cycle prints one line and appends one JSON line with its results and the GPU temperature and power. It stops at the first failure (`--keep-going` to carry on), and Ctrl-C prints a summary.
 
 ## Options
 
@@ -169,14 +202,14 @@ To record GPU temperature, clocks and power, install `nvidia-ml-py` (`pip instal
 ## Limits
 
 - So far, faults are simulated by flipping single bits. Real faulty chips can be pickier, failing only on certain inputs. Data from real fleets is the biggest missing piece.
-- Only matrix multiplies are checked. Attention kernels, the backward pass and the optimizer step are not covered yet.
-- The fast kernel targets NVIDIA GPUs. It may also run on AMD GPUs through Triton, but that is untested. Other chips use the slower `torch` backend.
+- Matrix multiplies are checked exactly. Attention is only sampled (see above), and the optimizer step is not checked.
+- The fast kernel targets NVIDIA GPUs. AMD GPUs are supported through ROCm since 0.3.0, but that support has not run on AMD hardware yet: [scripts/run_v030_amd_check.sh](scripts/run_v030_amd_check.sh) is the first test, and results are welcome. Other chips use the slower `torch` backend.
 
 ## Roadmap
 
 ```mermaid
 flowchart LR
-    A["Burn-in<br/>when a node joins<br/><i>planned</i>"] --> B["Preflight<br/>before each job<br/><b>check --quick</b>"]
+    A["Burn-in<br/>when a node joins<br/><b>burnin</b>"] --> B["Preflight<br/>before each job<br/><b>check --quick</b>"]
     B --> C["Active check<br/>a few minutes, daily<br/><b>check</b>"]
     C --> D["In-run monitoring<br/>always on<br/><b>ABFTMonitor</b>"]
 ```
@@ -184,9 +217,8 @@ flowchart LR
 Next up:
 
 1. Run on real fleets and measure false alarms over thousands of checks.
-2. Support AMD GPUs, then TPU and Trainium.
-3. A long stress mode for burn-in.
-4. Cover attention and the backward pass.
+2. Test the AMD support on AMD GPUs, then add TPU and Trainium.
+3. An exact check for attention, and a check of the optimizer step.
 
 ## Share your results
 

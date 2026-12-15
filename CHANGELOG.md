@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 (2026-12-15)
+
+A cheaper in-run monitor, checks for the backward pass and attention, a burn-in mode, and experimental AMD support.
+
+- The fused monitor costs less: 1.07x on TinyGPT medium in bf16 inference against 1.15x for 0.2.0, measured on the same RTX A4000 in one session (large: 1.06x against 1.07x). Most of the old cost was host time. After the first call, the compiled Triton kernel is now launched directly, skipping Triton's argument binding, and the in-kernel path no longer adds a forward hook to each Linear. `SDCWATCH_FAST_LAUNCH=0` turns the direct launch off.
+- `ABFTMonitor(..., check_backward=True)`: both gradient matmuls of every Linear go through the checked kernel too, with mismatches logged as `abft_bwd` and the layer name. Off by default. A training step costs 1.16x plain PyTorch on TinyGPT large with both checks (1.06x with the forward check alone), and 1.44x on the smaller, launch-bound TinyGPT medium (1.08x).
+- `AttentionCheck`: a sampled check of `torch.nn.functional.scaled_dot_product_attention`. Each call recomputes one (batch, head) slice in fp32 and compares it with the fast kernel's output, with limits calibrated per call site. The slice moves on with every call, so coverage builds up over calls rather than being complete on each one. Causal and explicit masks, custom scales and grouped query attention are handled; calls with dropout are skipped. 1.04x on TinyGPT large and 1.09x on medium, with no false alarms.
+- `sdcwatch burnin --hours H`: check cycles back to back for hours, every dtype and pattern by default, with the matrix size taking turns (1024, 2048, 4096). Limits are set on the first clean cycle at each size and kept, so a GPU that drifts as it heats up cannot loosen them. One JSON line per cycle (`--jsonl`), a stop at the first failure unless `--keep-going`, and a summary on Ctrl-C.
+- `run_check(limits=...)` takes a checksum limit per dtype and pattern, for example from an earlier report.
+- AMD GPUs through ROCm, experimental: AMD tile configs, IEEE math for fp32 (most AMD GPUs have no TF32), and Triton's normal launch path. This has not run on AMD hardware. `scripts/run_v030_amd_check.sh` is the first test. Reports name the ROCm version (`rocm` in `host`) in place of `cuda`.
+- `FaultInjector` has two new fault kinds, `grad_input` and `grad_weight`, which flip a bit in the next backward pass.
+- The checksum vectors are built without fp32 and absolute-value copies of each weight, about 4x faster and bit-identical. This was most of the forward check's cost in training, where `refresh()` rebuilds them after every step.
+- Fixed: `ABFTMonitor.flush()` failed when no fused check had run yet, which broke `benchmarks/profile_overhead.py --cuda-graph`.
+- The health check is unchanged: the same speed and the same output bits as 0.2.0.
+
 ## 0.2.0 (2026-12-14)
 
 More ways to stress the math, a faster loop, and a container image.
