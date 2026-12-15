@@ -115,7 +115,8 @@ def main():
         def run():
             g.replay()
             if mon is not None:
-                mon._res_dirty = True  # Python hooks do not run on replay; read the results anyway
+                # Python hooks do not run on replay; read the results anyway (none with checks off)
+                mon._res_dirty = mon._res is not None
                 mon.flush()
         return run
 

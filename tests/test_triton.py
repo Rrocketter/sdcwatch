@@ -272,3 +272,17 @@ def test_accumulator_fault_needs_fused_monitor():
     with pytest.raises(RuntimeError):
         with FaultInjector(m, Fault("accumulator", "head", 0, 30)):
             pass
+
+
+def test_flush_with_checks_off_does_not_fail():
+    # the CUDA graph benchmark marks results dirty after a replay, even with the
+    # kernel check off, when no result buffer exists
+    m = torch.nn.Linear(32, 16).to(DEV)
+    log = EventLog()
+    mon = ABFTMonitor(m, log, fused=True, deferred=True)
+    mon.kernel_check = False
+    with torch.no_grad():
+        m(torch.randn(4, 32, device=DEV))
+    mon._res_dirty = True
+    mon.flush()
+    assert log.events == []

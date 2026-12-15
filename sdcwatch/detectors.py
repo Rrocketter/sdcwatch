@@ -276,7 +276,7 @@ class ABFTMonitor:
     @torch.no_grad()
     def flush(self) -> None:
         """Read all pending results with one device sync and log any mismatches."""
-        if self._res_dirty:
+        if self._res_dirty and self._res is not None:  # None: no fused check has run yet
             vals = self._res.tolist()  # the one sync
             self._res.zero_()
             self._res_dirty = False
