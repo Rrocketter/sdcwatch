@@ -31,10 +31,19 @@ from . import __version__
 from .backends import Backend, DeviceInfo, InjectedFault, get_backend
 
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-N_PATTERNS = 4
+N_PATTERNS = 4              # input pairs in the "random" pattern
+PATTERNS = ("random", "ones", "alternating", "large", "small", "denormal")
+DEFAULT_PATTERNS = ("random",)
 CALIBRATION_MARGIN = 64.0   # limit = this x the clean checksum noise measured at the start
 MAX_THRESHOLD = 8.0         # never looser than this
 MIN_THRESHOLD = 1e-4        # if clean runs are exact, still allow fp32 noise
+
+# Power-of-two scale for x and w in the "large" and "small" patterns, per dtype. Exact,
+# so the mantissas are the same as in the random inputs. Picked so the outputs stay in
+# the dtype's normal range (fp16 overflows at 65504) and the fp32 checksum sums of
+# size x size products can neither overflow nor sink to the 1e-30 floor of the ratio.
+_EXPONENT = {"large": {"bf16": 24, "fp16": 5, "fp32": 24},
+             "small": {"bf16": -28, "fp16": -6, "fp32": -28}}
 
 
 @dataclass
@@ -51,6 +60,9 @@ class DeviceResult:
     status: str = "pass"
     reasons: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    # per pattern group ("bf16/random"): runs, max_ratio, checksum_failures
+    by_pattern: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    vote_flagged: bool = False  # the cross-GPU vote flagged this device
 
 
 @dataclass
@@ -67,6 +79,10 @@ class Report:
     injected_on: Optional[int] = None
     clean_noise: Optional[float] = None
     threshold_source: str = "fixed"
+    patterns: List[str] = field(default_factory=lambda: list(DEFAULT_PATTERNS))
+    cases: List[str] = field(default_factory=list)          # one label per digest
+    limits: Dict[str, float] = field(default_factory=dict)  # checksum limit per pattern group
+    noise: Dict[str, float] = field(default_factory=dict)   # clean noise (median device) per group
 
     @property
     def ok(self) -> bool:
@@ -90,6 +106,72 @@ def _patterns(size: int, dtype: torch.dtype) -> List[tuple]:
     return out
 
 
+def pattern_inputs(name: str, size: int, dtype: str) -> List[tuple]:
+    """The (x, w) input pairs of one named pattern, made on the CPU.
+
+    random       4 pairs of Gaussian inputs, one with larger exponents (the default)
+    ones         x and w all ones: every output is exactly size
+    alternating  signs alternate along K, so each dot product cancels, and along N,
+                 so each row sum of the output cancels
+    large        Gaussian inputs scaled up by a power of two (see _EXPONENT)
+    small        Gaussian inputs scaled down by a power of two
+    denormal     half the entries of x and of w are subnormal in the input dtype
+    """
+    dt = DTYPES[dtype]
+    if name == "random":
+        return _patterns(size, dt)
+    if name not in PATTERNS:
+        raise ValueError(f"unknown pattern {name!r} (use {', '.join(PATTERNS)})")
+    g = torch.Generator().manual_seed(2000 + PATTERNS.index(name))
+    x = torch.randn(size, size, generator=g)
+    w = torch.randn(size, size, generator=g) / size ** 0.5
+    if name == "ones":
+        x, w = torch.ones(size, size), torch.ones(size, size)
+    elif name == "alternating":
+        i = torch.arange(size)
+        x = x.abs() * (1 - 2 * ((i[:, None] + i[None, :]) % 2))  # x[m, k]: sign (-1)^(m+k)
+        w = w.abs() * (1 - 2 * (i[:, None] % 2))                 # w[n, k]: sign (-1)^n
+    elif name in _EXPONENT:
+        scale = 2.0 ** _EXPONENT[name][dtype]
+        x, w = x * scale, w * scale
+    elif name == "denormal":
+        # Products with a subnormal factor are far below the checksum noise, so a GPU
+        # that flushes subnormals to zero in one unit and not in another still passes.
+        # In fp16 the subnormals are normal fp32 numbers, so there they count in full.
+        tiny = torch.finfo(dt).tiny  # smallest normal number of the input dtype
+
+        def subnormal(t):
+            u = torch.rand(t.shape, generator=g, dtype=torch.float64)
+            pick = torch.rand(t.shape, generator=g) < 0.5
+            return torch.where(pick, torch.sign(t).double() * u * tiny, t.double())
+        x, w = subnormal(x), subnormal(w)
+    return [(x.to(dt), w.to(dt))]
+
+
+@dataclass
+class Case:
+    """One input pair of one pattern in one dtype."""
+    dtype: str
+    pattern: str
+    index: int
+    x: torch.Tensor
+    w: torch.Tensor
+
+    @property
+    def group(self) -> str:
+        """Limits, counts and the self-test are per group: dtype and pattern."""
+        return f"{self.dtype}/{self.pattern}"
+
+    @property
+    def label(self) -> str:
+        return f"{self.group}#{self.index}"
+
+
+def make_cases(size: int, dtypes: List[str], patterns: List[str]) -> List[Case]:
+    return [Case(dt, name, i, x, w) for dt in dtypes for name in patterns
+            for i, (x, w) in enumerate(pattern_inputs(name, size, dt))]
+
+
 def _digest(y: torch.Tensor) -> str:
     raw = y.detach().contiguous().cpu().view(torch.uint8).numpy().tobytes()
     return hashlib.sha256(raw).hexdigest()[:16]
@@ -100,70 +182,120 @@ def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(a.view(iv), b.view(iv))
 
 
-def _run_device(backend: Backend, dev: DeviceInfo, patterns, deadline: float, threshold: float,
-                inject: bool, size: int, result: DeviceResult) -> None:
+def _fault_site(case: Case, backend: str) -> InjectedFault:
+    """Where the self-test flips a bit for this case: the largest output of row size // 3.
+
+    A flip that makes a small output smaller moves the row sum by little, so where
+    the bit lands decides how far over the limit the checksum goes. Taking the
+    largest output of the row makes the self-test result the same on every GPU and
+    for every pattern, instead of depending on the value that happens to sit at a
+    fixed position. How often random flips are caught is measured by the benchmarks.
+
+    Which bit: the Triton backend flips a bit of the fp32 accumulator in every
+    dtype, the torch backend a bit of an fp32 output. Either way the flip shrinks
+    the output by 2^32 or more, so it nearly vanishes: the hard case that 0.1.1
+    found on real GPUs, where a flip that makes an output huge would pass even a
+    loose limit. That is bit 28 when it is set (the 0.1.x flip), else the highest
+    exponent bit that is set. The torch backend checks bf16 and fp16 outputs after
+    rounding, where a flip that shrinks the output stays under the limit at large
+    sizes (its known weakness, see the README), so there it flips the highest
+    exponent bit that is 0, which makes the output larger.
+    """
+    row = case.x.shape[0] // 3
+    y_row = case.x[row].double() @ case.w.double().t()
+    col = int(y_row.abs().argmax())
+    if backend == "triton" or case.x.dtype == torch.float32:
+        v = int(y_row[col].float().view(torch.int32).item())
+        bit = 28 if (v >> 28) & 1 else next((b for b in range(30, 22, -1) if (v >> b) & 1), 28)
+        return InjectedFault(row=row, col=col, bit=bit)
+    v = int(y_row[col].to(case.x.dtype).view(torch.int16).item()) & 0xFFFF
+    low = 10 if case.x.dtype == torch.float16 else 7  # lowest exponent bit
+    bit = next((b for b in range(14, low - 1, -1) if not (v >> b) & 1), 13)
+    return InjectedFault(row=row, col=col, bit=bit)
+
+
+def _inject_plan(cases: List[Case], backend: Backend) -> Dict[int, InjectedFault]:
+    """One injected fault per pattern group, on the group's first case."""
+    plan: Dict[int, InjectedFault] = {}
+    seen = set()
+    for i, case in enumerate(cases):
+        if case.group not in seen:
+            seen.add(case.group)
+            plan[i] = _fault_site(case, backend.name)
+    return plan
+
+
+def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: float,
+                limits: Dict[str, float], inject: Dict[int, InjectedFault], size: int,
+                result: DeviceResult) -> None:
     try:
         if dev.torch_device.type == "cuda":
             torch.cuda.set_device(dev.torch_device)
         data = []
-        for x, w in patterns:
-            xd, wd = x.to(dev.torch_device), w.to(dev.torch_device)
+        for case in cases:
+            xd, wd = case.x.to(dev.torch_device), case.w.to(dev.torch_device)
             data.append((xd, wd, backend.prepare(wd)))
-        golden: List[Optional[torch.Tensor]] = [None] * len(data)
+        n = len(data)
+        stats = {c.group: {"runs": 0, "max_ratio": 0.0, "checksum_failures": 0} for c in cases}
+        golden: List[Optional[torch.Tensor]] = [None] * n
         start = time.perf_counter()
         it = 0
         while True:
-            p = it % len(data)
+            p = it % n
             xd, wd, st = data[p]
-            fault = None
-            if inject and it == len(data) + 1:  # after every pattern has its reference output
-                bit = 28 if (backend.name == "triton" or xd.dtype == torch.float32) else 13
-                fault = InjectedFault(row=size // 3, col=size // 5, bit=bit)
+            # second pass: every case already has its reference output
+            fault = inject.get(p) if n <= it < 2 * n else None
             y, ratio = backend.checked_matmul(xd, wd, st, fault)
+            s = stats[cases[p].group]
+            s["runs"] += 1
+            s["max_ratio"] = max(s["max_ratio"], ratio)
             result.max_ratio = max(result.max_ratio, ratio)
-            if not ratio <= threshold:  # also true for NaN
+            if not ratio <= limits[cases[p].group]:  # also true for NaN
                 result.checksum_failures += 1
+                s["checksum_failures"] += 1
             if golden[p] is None:
                 golden[p] = y.clone()
             elif not _same_bits(y, golden[p]):
                 result.repeat_mismatches += 1
             it += 1
-            if it >= 2 * len(data) and time.time() >= deadline:
+            if it >= 2 * n and time.time() >= deadline:
                 break
         backend.synchronize(dev.torch_device)
         result.seconds = time.perf_counter() - start
         result.iterations = it
         result.tflops = 2.0 * size ** 3 * it / max(result.seconds, 1e-9) / 1e12
         result.digests = [_digest(g) for g in golden]
+        result.by_pattern = stats
     except Exception as e:  # report the error, keep checking the other devices
         result.error = f"{type(e).__name__}: {e}"
 
 
-def _warmup(backend: Backend, devs: List[DeviceInfo], patterns) -> tuple:
-    """Run every pattern once per device, one device at a time, before the timed run.
+def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tuple:
+    """Run every case once per device, one device at a time, before the timed run.
 
     Two jobs:
     1. The first call on each GPU compiles the Triton kernel. Doing that from
        several threads at once can race in Triton's compile cache, so it happens
        here, in order, on the main thread, and outside the time budget.
     2. It measures the clean checksum noise. The kernel config is fixed, so a
-       healthy GPU gives the exact same ratio for a pattern on every run, and the
+       healthy GPU gives the exact same ratio for a case on every run, and the
        noise measured here is the noise for the whole check.
 
-    Returns (errors, noise): devices that failed with the error, and each
-    device's worst clean ratio.
+    Returns (errors, noise): devices that failed with the error, and for each
+    device the worst clean ratio of each pattern group.
     """
     errors: Dict[int, str] = {}
-    noise: Dict[int, float] = {}
+    noise: Dict[int, Dict[str, float]] = {}
     for d in devs:
         try:
             if d.torch_device.type == "cuda":
                 torch.cuda.set_device(d.torch_device)
-            worst = 0.0
-            for x, w in patterns:
-                xd, wd = x.to(d.torch_device), w.to(d.torch_device)
+            worst: Dict[str, float] = {}
+            for case in cases:
+                xd, wd = case.x.to(d.torch_device), case.w.to(d.torch_device)
                 _, ratio = backend.checked_matmul(xd, wd, backend.prepare(wd))
-                worst = max(worst, ratio) if ratio == ratio else float("inf")
+                prev = worst.get(case.group, 0.0)
+                worst[case.group] = max(prev, ratio) if ratio == ratio else float("inf")
             backend.synchronize(d.torch_device)
             noise[d.index] = worst
         except Exception as e:
@@ -172,7 +304,7 @@ def _warmup(backend: Backend, devs: List[DeviceInfo], patterns) -> tuple:
 
 
 def _calibrate(noise: Dict[int, float]) -> float:
-    """Checksum limit from the clean noise of all devices.
+    """Checksum limit from the clean noise of all devices, for one pattern group.
 
     Uses the median device, so one faulty GPU cannot loosen the limit for the
     others. The noise estimate in the kernel grows with matrix size much faster
@@ -187,7 +319,7 @@ def _calibrate(noise: Dict[int, float]) -> float:
     return min(MAX_THRESHOLD, max(MIN_THRESHOLD, CALIBRATION_MARGIN * median))
 
 
-def _cross_device_vote(results: List[DeviceResult]) -> None:
+def _cross_device_vote(results: List[DeviceResult], labels: Optional[List[str]] = None) -> None:
     by_model: Dict[str, List[DeviceResult]] = defaultdict(list)
     for r in results:
         if r.error is None and r.digests:
@@ -196,6 +328,7 @@ def _cross_device_vote(results: List[DeviceResult]) -> None:
         if len(group) < 2:
             continue
         for p in range(len(group[0].digests)):
+            label = labels[p] if labels else p
             counts: Dict[str, int] = defaultdict(int)
             for r in group:
                 counts[r.digests[p]] += 1
@@ -205,21 +338,25 @@ def _cross_device_vote(results: List[DeviceResult]) -> None:
             if n > len(group) // 2:
                 for r in group:
                     if r.digests[p] != top:
-                        r.reasons.append(f"pattern {p}: output differs from the other {n} GPUs of this model")
+                        r.vote_flagged = True
+                        r.reasons.append(f"pattern {label}: output differs from the other {n} GPUs of this model")
             else:
                 others = ", ".join(str(r.index) for r in group)
                 for r in group:
-                    r.reasons.append(f"pattern {p}: GPUs {others} disagree and there is no majority")
+                    r.vote_flagged = True
+                    r.reasons.append(f"pattern {label}: GPUs {others} disagree and there is no majority")
 
 
 def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "bf16",
               backend: str = "auto", device_type: Optional[str] = None,
               devices: Optional[List[int]] = None, threshold: Optional[float] = None,
-              inject_on: Optional[int] = None) -> Report:
+              inject_on: Optional[int] = None, patterns: Optional[List[str]] = None) -> Report:
     """Run the health check on every visible device (or the listed ones).
 
-    threshold: checksum limit in fp32 noise units. None (default) sets it from
-    the clean noise measured at the start (64x the median device, at most 8).
+    threshold: checksum limit in fp32 noise units, for every pattern. None
+    (default) sets one limit per pattern group from the clean noise measured at
+    the start (64x the median device, at most 8).
+    patterns: names from PATTERNS (default: random only).
     """
     be = get_backend(backend, device_type)
     devs = be.devices()
@@ -231,17 +368,29 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         size = 2048 if devs[0].torch_device.type == "cuda" else 256
     if be.name == "triton" and devs[0].torch_device.type == "cpu":
         size = min(size, 128)  # Triton interpreter: correctness only
-    patterns = _patterns(size, DTYPES[dtype])
+    patterns = list(patterns or DEFAULT_PATTERNS)
+    cases = make_cases(size, [dtype], patterns)
+    groups = list(dict.fromkeys(c.group for c in cases))
     results = [DeviceResult(d.index, d.name) for d in devs]
-    warm_errors, noise = _warmup(be, devs, patterns)
-    source = "fixed"
+    warm_errors, noise = _warmup(be, devs, cases)
+    group_noise = {}
+    for g in groups:
+        vals = sorted(noise[i][g] for i in noise)
+        group_noise[g] = vals[len(vals) // 2] if vals else None
     if threshold is None:
-        threshold, source = _calibrate(noise), "calibrated"
-    clean_noise = sorted(noise.values())[len(noise) // 2] if noise else None
+        limits = {g: _calibrate({i: noise[i][g] for i in noise}) for g in groups}
+        source = "calibrated"
+    else:
+        limits = {g: threshold for g in groups}
+        source = "fixed"
+    known = [v for v in group_noise.values() if v is not None]
+    clean_noise = max(known) if known else None
+    plan = _inject_plan(cases, be)
     started = time.time()
     deadline = started + seconds
     threads = [threading.Thread(target=_run_device,
-                                args=(be, d, patterns, deadline, threshold, inject_on == d.index, size, r))
+                                args=(be, d, cases, deadline, limits, plan if inject_on == d.index else {},
+                                      size, r))
                for d, r in zip(devs, results) if d.index not in warm_errors]
     for r in results:
         if r.index in warm_errors:
@@ -254,12 +403,13 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     for r in results:
         if r.error:
             r.reasons.append(f"error: {r.error}")
-        if r.checksum_failures:
-            r.reasons.append(f"checksum mismatch on {r.checksum_failures} of {r.iterations} runs "
-                             f"(worst {r.max_ratio:.3g}x noise, limit {threshold:.3g}x)")
+        for g, s in r.by_pattern.items():
+            if s["checksum_failures"]:
+                r.reasons.append(f"checksum mismatch on {s['checksum_failures']} of {s['runs']} {g} runs "
+                                 f"(worst {s['max_ratio']:.3g}x noise, limit {limits[g]:.3g}x)")
         if r.repeat_mismatches:
             r.reasons.append(f"same inputs gave different outputs on {r.repeat_mismatches} runs")
-    _cross_device_vote(results)
+    _cross_device_vote(results, [c.label for c in cases])
     for r in results:
         r.status = "fail" if r.reasons else "pass"
 
@@ -272,25 +422,41 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         pass
     if torch.cuda.is_available():
         host["cuda"] = str(torch.version.cuda)
-    return Report(__version__, be.name, dtype, size, seconds, threshold, started, host, results, inject_on,
-                  clean_noise, source)
+    return Report(__version__, be.name, dtype, size, seconds, max(limits.values()), started, host, results,
+                  inject_on, clean_noise, source, patterns, [c.label for c in cases], limits, group_noise)
 
 
 def format_report(rep: Report) -> str:
+    extra = "" if rep.patterns == list(DEFAULT_PATTERNS) else f", patterns {','.join(rep.patterns)}"
     lines = [f"sdcwatch {rep.sdcwatch_version} health check: backend {rep.backend}, {rep.dtype}, "
-             f"{rep.size}x{rep.size} matmuls, {rep.seconds_budget:g} s budget", ""]
+             f"{rep.size}x{rep.size} matmuls{extra}, {rep.seconds_budget:g} s budget", ""]
     lines.append(f"{'Dev':<4} {'Model':<28} {'Runs':>7} {'TFLOP/s':>8} {'Worst ratio':>12}  Result")
     for d in rep.devices:
         lines.append(f"{d.index:<4} {d.name[:28]:<28} {d.iterations:>7} {d.tflops:>8.2f} "
                      f"{d.max_ratio:>12.3g}  {d.status.upper()}")
         for reason in d.reasons:
             lines.append(f"     - {reason}")
-    how = (f"set to {CALIBRATION_MARGIN:g}x the clean noise measured at the start ({rep.clean_noise:.3g})"
-           if rep.threshold_source == "calibrated" and rep.clean_noise is not None else "set by --threshold")
-    lines += ["", "Worst ratio is the largest checksum error seen, in units of fp32 rounding noise. "
-              f"The limit is {rep.threshold:.3g}, {how}."]
+    calibrated = rep.threshold_source == "calibrated"
+    if len(rep.limits) <= 1:
+        how = (f"set to {CALIBRATION_MARGIN:g}x the clean noise measured at the start ({rep.clean_noise:.3g})"
+               if calibrated and rep.clean_noise is not None else "set by --threshold")
+        lines += ["", "Worst ratio is the largest checksum error seen, in units of fp32 rounding noise. "
+                  f"The limit is {rep.threshold:.3g}, {how}."]
+    else:
+        lines += ["", "Worst ratio is the largest checksum error seen, in units of fp32 rounding noise. "
+                  "Each pattern has its own limit, " +
+                  (f"set to {CALIBRATION_MARGIN:g}x its clean noise measured at the start (at most "
+                   f"{MAX_THRESHOLD:g})." if calibrated else "set by --threshold."), ""]
+        lines.append(f"     {'Pattern':<18} {'Clean noise':>12} {'Limit':>10} {'Worst seen':>11}")
+        for g, lim in rep.limits.items():
+            seen = [d.by_pattern[g]["max_ratio"] for d in rep.devices if g in d.by_pattern]
+            nz = rep.noise.get(g)
+            lines.append(f"     {g:<18} {(f'{nz:.3g}' if nz is not None else '-'):>12} {lim:>10.3g} "
+                         f"{(f'{max(seen):.3g}' if seen else '-'):>11}")
     if rep.injected_on is not None:
-        lines.append(f"Self-test: one bit was flipped on purpose on device {rep.injected_on}.")
+        lines.append(f"Self-test: one bit was flipped on purpose on device {rep.injected_on}, "
+                     "once in each pattern." if len(rep.limits) > 1 else
+                     f"Self-test: one bit was flipped on purpose on device {rep.injected_on}.")
     lines.append("")
     lines.append("All devices passed." if rep.ok else "At least one device FAILED. See the reasons above.")
     return "\n".join(lines)

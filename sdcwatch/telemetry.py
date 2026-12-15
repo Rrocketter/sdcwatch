@@ -21,7 +21,7 @@ from typing import Optional
 
 from .healthcheck import Report
 
-SCHEMA = 1
+SCHEMA = 2  # 2: patterns, limits
 CONFIG_DIR = Path(os.environ.get("SDCWATCH_HOME", Path.home() / ".sdcwatch"))
 
 
@@ -64,6 +64,8 @@ def build_payload(rep: Report) -> dict:
         "seconds_budget": rep.seconds_budget,
         "threshold": rep.threshold,
         "threshold_source": rep.threshold_source,
+        "patterns": list(rep.patterns),
+        "limits": dict(rep.limits),
         "clean_noise": rep.clean_noise,
         "self_test": rep.injected_on is not None,
         "software": dict(rep.host),
@@ -74,7 +76,7 @@ def build_payload(rep: Report) -> dict:
             "max_ratio": d.max_ratio if d.max_ratio == d.max_ratio and d.max_ratio != float("inf") else None,
             "checksum_failures": d.checksum_failures,
             "repeat_mismatches": d.repeat_mismatches,
-            "cross_gpu_flag": any("pattern" in r for r in d.reasons),
+            "cross_gpu_flag": d.vote_flagged,
             "status": d.status,
             "errored": d.error is not None,
         } for d in rep.devices],

@@ -6,6 +6,16 @@ import json
 import sys
 
 from . import __version__
+from .healthcheck import PATTERNS as PATTERN_NAMES
+
+
+def _pattern_list(text: str) -> list:
+    names = list(PATTERN_NAMES) if text.strip() == "all" else [t.strip() for t in text.split(",") if t.strip()]
+    bad = [n for n in names if n not in PATTERN_NAMES]
+    if bad or not names:
+        raise argparse.ArgumentTypeError(f"unknown pattern {', '.join(bad) or text!r} "
+                                         f"(use all, or a comma-separated list of {', '.join(PATTERN_NAMES)})")
+    return list(dict.fromkeys(names))
 
 
 def _add_check_args(p: argparse.ArgumentParser) -> None:
@@ -19,6 +29,9 @@ def _add_check_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gpus", default=None, help="comma-separated GPU indices to check (default: all visible)")
     p.add_argument("--threshold", type=float, default=None,
                    help="checksum limit in fp32 noise units (default: 64x the clean noise measured at the start, at most 8)")
+    p.add_argument("--patterns", type=_pattern_list, default=None, metavar="LIST",
+                   help="input patterns: all, or a comma-separated list of " + ", ".join(PATTERN_NAMES)
+                   + " (default: random)")
     p.add_argument("--json", metavar="PATH", default=None, help="also write the full report as JSON")
 
 
@@ -29,7 +42,8 @@ def _run(args, inject_on=None):
     dtype = args.dtype or ("bf16" if get_backend(args.backend, args.device).name == "triton" else "fp32")
     gpus = [int(g) for g in args.gpus.split(",")] if args.gpus else None
     rep = run_check(seconds=seconds, size=args.size, dtype=dtype, backend=args.backend,
-                    device_type=args.device, devices=gpus, threshold=args.threshold, inject_on=inject_on)
+                    device_type=args.device, devices=gpus, threshold=args.threshold, inject_on=inject_on,
+                    patterns=args.patterns)
     print(format_report(rep))
     if args.json:
         with open(args.json, "w") as fh:
@@ -77,16 +91,19 @@ def main(argv=None) -> int:
             rep = _run(args, inject_on=target)
             flagged = [d.index for d in rep.devices if d.status == "fail"]
             hit = next((d for d in rep.devices if d.index == target), None)
-            by_checksum = hit is not None and hit.checksum_failures > 0
+            groups = list(rep.limits)
+            missed = [g for g in groups if hit is None or not hit.by_pattern.get(g, {}).get("checksum_failures")]
             by_repeat = hit is not None and hit.repeat_mismatches > 0
-            if flagged == [target] and by_checksum:
+            if flagged == [target] and not missed:
                 tests = "checksum" + (" and repeat test" if by_repeat else "")
-                print(f"\nSelf-test PASSED: the flipped bit was caught by the {tests} on device {target}, "
+                where = f" in all {len(groups)} patterns" if len(groups) > 1 else ""
+                print(f"\nSelf-test PASSED: the flipped bit was caught by the {tests}{where} on device {target}, "
                       "and no other device was flagged.")
                 return 0
             if flagged == [target]:
                 print(f"\nSelf-test FAILED: device {target} was flagged, but the checksum missed the flipped bit "
-                      "(only the repeat test caught it). Please report this with the output above.")
+                      f"in {', '.join(missed)} (only the repeat test caught it). "
+                      "Please report this with the output above.")
                 return 1
             print("\nSelf-test FAILED: the check did not flag exactly the corrupted device.")
             return 1

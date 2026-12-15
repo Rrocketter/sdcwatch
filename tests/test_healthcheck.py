@@ -114,7 +114,7 @@ def test_telemetry_is_off_by_default_and_payload_is_anonymous(monkeypatch, tmp_p
     p = telemetry.build_payload(rep)
     assert set(p) == {"schema", "install_id", "sdcwatch_version", "backend", "dtype", "size",
                       "seconds_budget", "threshold", "threshold_source", "clean_noise", "self_test",
-                      "software", "devices"}
+                      "software", "devices", "patterns", "limits"}
     assert p["install_id"] == telemetry.install_id()  # stable across calls
     text = json.dumps(p)
     import platform
@@ -127,7 +127,7 @@ def test_telemetry_is_off_by_default_and_payload_is_anonymous(monkeypatch, tmp_p
 
 def test_warmup_reports_a_device_that_fails_and_keeps_the_others():
     from sdcwatch.backends import DeviceInfo
-    from sdcwatch.healthcheck import _patterns, _warmup
+    from sdcwatch.healthcheck import _warmup, make_cases
 
     class Flaky(TorchBackend):
         def checked_matmul(self, x, w, state, fault=None):
@@ -139,9 +139,9 @@ def test_warmup_reports_a_device_that_fails_and_keeps_the_others():
     be = Flaky("cpu")
     cpu = torch.device("cpu")
     devs = [DeviceInfo(0, "CPU", cpu), DeviceInfo(1, "CPU", cpu)]
-    errors, noise = _warmup(be, devs, _patterns(32, torch.float32)[:1])
+    errors, noise = _warmup(be, devs, make_cases(32, ["fp32"], ["random"])[:1])
     assert list(errors) == [1] and "compile failed" in errors[1]
-    assert list(noise) == [0] and noise[0] < 1.0
+    assert list(noise) == [0] and noise[0]["fp32/random"] < 1.0
 
 
 def test_calibrated_limit_uses_the_median_device_and_stays_in_bounds():
