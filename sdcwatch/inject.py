@@ -45,7 +45,10 @@ def flip_bit(t: torch.Tensor, flat_index: int, bit: int) -> None:
 
 @dataclass
 class Fault:
-    kind: str  # "activation", "accumulator" or "weight"
+    # "activation", "accumulator" or "weight"; with ABFTMonitor(check_backward=True)
+    # also "grad_input" or "grad_weight": an accumulator flip in the dL/dx or dL/dW
+    # matmul of the next backward pass (flat_index into that gradient)
+    kind: str
     module_name: str
     flat_index: int
     bit: int
@@ -90,6 +93,10 @@ class FaultInjector:
             if "forward" not in module.__dict__:
                 raise RuntimeError("accumulator faults need ABFTMonitor(model, log, fused=True)")
             module._sdc_acc_fault = self.fault  # read by the fused forward, fires once
+        elif self.fault.kind in ("grad_input", "grad_weight"):
+            if "forward" not in module.__dict__:
+                raise RuntimeError("gradient faults need ABFTMonitor(model, log, fused=True, check_backward=True)")
+            module.__dict__["_sdc_bwd_fault"] = self.fault  # read by the checked backward, fires once
         else:
             raise ValueError(self.fault.kind)
         return self
@@ -100,6 +107,9 @@ class FaultInjector:
         if self.fault.kind == "accumulator":
             module = dict(self.model.named_modules())[self.fault.module_name]
             module.__dict__.pop("_sdc_acc_fault", None)
+        if self.fault.kind in ("grad_input", "grad_weight"):
+            module = dict(self.model.named_modules())[self.fault.module_name]
+            module.__dict__.pop("_sdc_bwd_fault", None)
         if self.fault.kind == "weight":
             module = dict(self.model.named_modules())[self.fault.module_name]
             flip_bit(module.weight.data, self.fault.flat_index, self.fault.bit)

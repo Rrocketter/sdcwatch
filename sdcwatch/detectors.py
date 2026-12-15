@@ -44,25 +44,31 @@ class EventLog:
 
 
 class _FusedLinearFn(torch.autograd.Function):
-    """Forward through the checked Triton kernel; backward with plain matmuls
-    (the backward pass is not checked yet)."""
+    """Forward through the checked Triton kernel. Backward with plain matmuls, or,
+    when backward is a callable (ABFTMonitor(check_backward=True)), through it:
+    it runs both gradient matmuls through the checked kernel too."""
 
     @staticmethod
-    def forward(ctx, x2, w, b, holder, kwargs):
+    def forward(ctx, x2, w, b, holder, kwargs, backward=None):
         from .triton_abft import abft_linear
         y, part, exp, bound, outpart = abft_linear(x2, w, b, **kwargs)
         holder["stats"] = (part, exp, bound, outpart)
         ctx.save_for_backward(x2, w)
         ctx.has_bias = b is not None
+        ctx.checked_backward = backward
         return y
 
     @staticmethod
     def backward(ctx, gy):
         x2, w = ctx.saved_tensors
-        gx = gy @ w
-        gw = gy.t() @ x2
-        gb = gy.sum(0) if ctx.has_bias else None
-        return gx, gw, gb, None, None
+        need_x, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if ctx.checked_backward is not None and gy.dtype == w.dtype:
+            gx, gw = ctx.checked_backward(gy, x2, w, need_x, need_w)
+        else:
+            gx = gy @ w if need_x else None
+            gw = gy.t() @ x2 if need_w else None
+        gb = gy.sum(0) if ctx.has_bias and ctx.needs_input_grad[2] else None
+        return gx, gw, gb, None, None, None
 
 
 class ABFTMonitor:
@@ -85,9 +91,14 @@ class ABFTMonitor:
 
     def __init__(self, model: nn.Module, log: EventLog, tau: float = 64.0, name: str = "abft",
                  deferred: Optional[bool] = None, fused: bool = False, check_store: bool = False,
-                 tf32: Optional[bool] = None) -> None:
+                 tf32: Optional[bool] = None, check_backward: bool = False) -> None:
         """deferred: keep results on the device and only read them in flush(), so the
-        check never forces a GPU sync mid-forward. Defaults to True on CUDA."""
+        check never forces a GPU sync mid-forward. Defaults to True on CUDA.
+
+        check_backward (fused only): also run the two gradient matmuls of every
+        Linear, dL/dx = dL/dy W and dL/dW = dL/dy^T x, through the checked kernel.
+        Mismatches are logged as name + "_bwd". The bias gradient (a sum) is not
+        checked."""
         self.log = log
         if deferred is None:
             deferred = any(p.is_cuda for p in model.parameters())
@@ -102,6 +113,9 @@ class ABFTMonitor:
         self.state = {}
         self.fused = fused
         self.check_store = check_store
+        self.check_backward = check_backward
+        if check_backward and not fused:
+            raise ValueError("check_backward needs fused=True")
         self.kernel_check = True  # set False to time the bare Triton matmul
         self.tf32 = torch.backends.cuda.matmul.allow_tf32 if tf32 is None else tf32
         self._mods = {}
@@ -124,7 +138,7 @@ class ABFTMonitor:
             if "forward" in m.__dict__:
                 raise RuntimeError(f"{name} already has a patched forward (two fused monitors?)")
             self._mods[name] = m
-            for key in (name, name + "#store"):
+            for key in (name, name + "#store") + ((name + "#bwd_x", name + "#bwd_w") if self.check_backward else ()):
                 self._slots[key] = len(self._slots)
             self.state[name] = self._fused_state(m)
             m.forward = types.MethodType(lambda mod, x, name=name: self._fused_forward(name, mod, x), m)
@@ -154,7 +168,13 @@ class ABFTMonitor:
             bsum, babs = bf.sum().reshape(1), bf.abs().sum().reshape(1)
         else:
             bsum = babs = torch.zeros(1, device=m.weight.device)
-        return {"c": c, "cabs": cabs, "bsum": bsum, "babs": babs}
+        st = {"c": c, "cabs": cabs, "bsum": bsum, "babs": babs}
+        if self.check_backward:
+            # dL/dx = dL/dy W is abft_linear(dL/dy, W^T): its checksum vector is the
+            # column sums of W^T, i.e. the row sums of W, stored like c
+            st["c_bwd"], st["cabs_bwd"] = column_sums(m.weight.detach().t(), tf32=self.tf32)
+            st["zero"] = torch.zeros(1, device=m.weight.device)
+        return st
 
     # ------------------------------------------------------------ calibration
     def start_calibration(self) -> None:
@@ -238,6 +258,48 @@ class ABFTMonitor:
         st["kw"] = (token, kw)
         return kw
 
+    def _ensure_res(self, device: torch.device) -> torch.Tensor:
+        if self._res is None:
+            self._res = torch.zeros(len(self._slots), device=device, dtype=torch.float32)
+        return self._res
+
+    @torch.no_grad()
+    def _checked_backward(self, name: str, gy: torch.Tensor, x2: torch.Tensor, w: torch.Tensor,
+                          need_x: bool, need_w: bool) -> tuple:
+        """Both gradient matmuls of one Linear, through the checked kernel.
+
+        dL/dx = gy W     = abft_linear(gy, W^T),   checksum vector: row sums of W
+        dL/dW = gy^T x   = abft_linear(gy^T, x^T), checksum vector: row sums of x
+        Each folds its worst ratio into its own slot, like the forward check.
+        """
+        from .triton_abft import AccFault, abft_linear, column_sums
+        st = self.state[name]
+        res = self._ensure_res(gy.device)
+        gy = gy.contiguous()
+        w = w.detach()
+        m = self._mods[name]
+        f = m.__dict__.get("_sdc_bwd_fault")
+        gx = gw = None
+        if need_x:
+            fault = None
+            if f is not None and not f.fired and f.kind == "grad_input":
+                fault = AccFault(f.flat_index // w.shape[1], f.flat_index % w.shape[1], f.bit, f.kfrac)
+                f.fired = True
+            gx = abft_linear(gy, w.t(), None, st["c_bwd"], st["cabs_bwd"], fault=fault, tf32=self.tf32,
+                             res=res, slot=self._slots[name + "#bwd_x"], bsum=st["zero"], babs=st["zero"])[0]
+        if need_w:
+            fault = None
+            if f is not None and not f.fired and f.kind == "grad_weight":
+                fault = AccFault(f.flat_index // w.shape[1], f.flat_index % w.shape[1], f.bit, f.kfrac)
+                f.fired = True
+            cx, cxabs = column_sums(x2.detach().t(), tf32=self.tf32)
+            gw = abft_linear(gy.t(), x2.detach().t(), None, cx, cxabs, fault=fault, tf32=self.tf32,
+                             res=res, slot=self._slots[name + "#bwd_w"], bsum=st["zero"], babs=st["zero"])[0]
+        self._res_dirty = True
+        if not self.deferred:
+            self.flush()
+        return gx, gw
+
     def _fused_forward(self, name: str, m: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         from .triton_abft import AccFault, abft_linear
         N = m.out_features
@@ -251,7 +313,10 @@ class ABFTMonitor:
         holder = {}
         w, b = m.weight, m.bias
         if torch.is_grad_enabled() and (x2.requires_grad or w.requires_grad):
-            y = _FusedLinearFn.apply(x2, w, b, holder, kw)
+            bwd = None
+            if self.check_backward:
+                bwd = lambda gy, xx, ww, nx, nw, name=name: self._checked_backward(name, gy, xx, ww, nx, nw)
+            y = _FusedLinearFn.apply(x2, w, b, holder, kw, bwd)
         else:
             y, *stats = abft_linear(x2, w.detach(), None if b is None else b.detach(), **kw)
             holder["stats"] = tuple(stats)
@@ -309,7 +374,7 @@ class ABFTMonitor:
                     continue
                 tol = self.layer_tau.get(key, self.tau)
                 if not v <= tol:  # also true for NaN
-                    det = self.name + ("_store" if key.endswith("#store") else "")
+                    det = self.name + {"store": "_store", "bwd_x": "_bwd", "bwd_w": "_bwd"}.get(key.partition("#")[2], "")
                     self.log.add(Event(det, key.split("#")[0], f"checksum mismatch, {v / tol:.1f}x tolerance"))
         if not self._pending:
             return
