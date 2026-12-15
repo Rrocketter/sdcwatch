@@ -29,6 +29,8 @@ import torch
 
 from . import __version__
 from .backends import Backend, DeviceInfo, InjectedFault, get_backend
+from .sensors import INTERVAL as SENSOR_INTERVAL
+from .sensors import SensorLog, format_sensors
 
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 N_PATTERNS = 4              # input pairs in the "random" pattern
@@ -63,6 +65,9 @@ class DeviceResult:
     # per pattern group ("bf16/random"): runs, max_ratio, checksum_failures
     by_pattern: Dict[str, Dict[str, float]] = field(default_factory=dict)
     vote_flagged: bool = False  # the cross-GPU vote flagged this device
+    # NVML readings during the run: samples, and min/max of temp_c, sm_clock_mhz,
+    # mem_clock_mhz, power_w. None without NVML (see sensors.py).
+    sensors: Optional[Dict[str, object]] = None
 
 
 @dataclass
@@ -83,6 +88,7 @@ class Report:
     cases: List[str] = field(default_factory=list)          # one label per digest
     limits: Dict[str, float] = field(default_factory=dict)  # checksum limit per pattern group
     noise: Dict[str, float] = field(default_factory=dict)   # clean noise (median device) per group
+    sensors_note: Optional[str] = None  # why there are no GPU sensor readings, if there are none
 
     @property
     def ok(self) -> bool:
@@ -402,10 +408,21 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     for r in results:
         if r.index in warm_errors:
             r.error = warm_errors[r.index]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    sensors = SensorLog.open([d for d in devs if d.index not in warm_errors])
+    try:
+        for t in threads:
+            t.start()
+        sensors.sample()
+        while True:  # sample the GPU sensors while the checks run; NVML stays out of the checked loop
+            alive = [t for t in threads if t.is_alive()]
+            if not alive:
+                break
+            alive[0].join(SENSOR_INTERVAL)
+            sensors.sample()
+        for r in results:
+            r.sensors = sensors.summary(r.index)
+    finally:
+        sensors.close()
 
     for r in results:
         if r.error:
@@ -430,7 +447,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     if torch.cuda.is_available():
         host["cuda"] = str(torch.version.cuda)
     return Report(__version__, be.name, dtype, size, seconds, max(limits.values()), started, host, results,
-                  inject_on, clean_noise, source, patterns, [c.label for c in cases], limits, group_noise)
+                  inject_on, clean_noise, source, patterns, [c.label for c in cases], limits, group_noise,
+                  sensors.note)
 
 
 def format_report(rep: Report) -> str:
@@ -441,6 +459,9 @@ def format_report(rep: Report) -> str:
     for d in rep.devices:
         lines.append(f"{d.index:<4} {d.name[:28]:<28} {d.iterations:>7} {d.tflops:>8.2f} "
                      f"{d.max_ratio:>12.3g}  {d.status.upper()}")
+        sensor_line = format_sensors(d.sensors)
+        if sensor_line:
+            lines.append(f"     {sensor_line}")
         for reason in d.reasons:
             lines.append(f"     - {reason}")
     calibrated = rep.threshold_source == "calibrated"
@@ -460,6 +481,8 @@ def format_report(rep: Report) -> str:
             nz = rep.noise.get(g)
             lines.append(f"     {g:<18} {(f'{nz:.3g}' if nz is not None else '-'):>12} {lim:>10.3g} "
                          f"{(f'{max(seen):.3g}' if seen else '-'):>11}")
+    if rep.sensors_note:
+        lines.append(f"Sensors: {rep.sensors_note}.")
     if rep.injected_on is not None:
         lines.append(f"Self-test: one bit was flipped on purpose on device {rep.injected_on}, "
                      "once in each pattern." if len(rep.limits) > 1 else
