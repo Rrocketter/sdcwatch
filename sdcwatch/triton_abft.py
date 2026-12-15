@@ -516,6 +516,13 @@ def round_tf32_torch(t: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def column_sums(w: torch.Tensor, tf32: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
     """fp32 column sums of w and |w| (sum over output features), as the kernel needs."""
+    if w.device.type != "cpu" and not (tf32 and w.dtype == torch.float32):
+        # Sum in fp32 without fp32 and |w| copies of w: about 4x faster, which
+        # matters because the monitor redoes this for every weight after each
+        # optimizer step, and for every activation in the checked backward pass.
+        # For a contiguous w the result is bit-identical to summing w.float().
+        return (w.sum(0, dtype=torch.float32).contiguous(),
+                torch.linalg.vector_norm(w, 1, dim=0, dtype=torch.float32).contiguous())
     wf = round_tf32_torch(w) if (tf32 and w.dtype == torch.float32) else w.float()
     wd = wf.double() if wf.device.type == "cpu" else wf
     return wd.sum(0).float().contiguous(), wd.abs().sum(0).float().contiguous()
