@@ -1,4 +1,4 @@
-"""Command line: `sdcwatch check`, `sdcwatch selftest`, `sdcwatch telemetry`."""
+"""Command line: `sdcwatch check`, `sdcwatch selftest`, `sdcwatch burnin`, `sdcwatch telemetry`."""
 from __future__ import annotations
 
 import argparse
@@ -67,6 +67,20 @@ def main(argv=None) -> int:
     _add_check_args(ps)
     ps.add_argument("--inject-gpu", type=int, default=None, help="device to corrupt (default: the first)")
 
+    pb = sub.add_parser("burnin", help="run check cycles for hours, as for a new node")
+    pb.add_argument("--hours", type=float, default=1.0, help="how long to run (default 1); the last cycle finishes")
+    pb.add_argument("--cycle-minutes", type=float, default=5.0, help="length of one check cycle (default 5)")
+    pb.add_argument("--sizes", default="1024,2048,4096",
+                    help="matrix sizes, one per cycle in turn (default 1024,2048,4096)")
+    pb.add_argument("--dtype", choices=["bf16", "fp16", "fp32", "all"], default="all")
+    pb.add_argument("--patterns", type=_pattern_list, default=None, metavar="LIST", help="input patterns (default: all)")
+    pb.add_argument("--backend", choices=["auto", "triton", "torch"], default="auto")
+    pb.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None, help="device type (default: auto)")
+    pb.add_argument("--gpus", default=None, help="comma-separated GPU indices (default: all visible)")
+    pb.add_argument("--keep-going", action="store_true", help="do not stop at the first failing cycle")
+    pb.add_argument("--jsonl", metavar="PATH", default=None, help="append one JSON line per cycle to this file")
+    pb.add_argument("--json", metavar="PATH", default=None, help="write the summary as JSON")
+
     pt = sub.add_parser("telemetry", help="show whether result sharing is on, and what it would send")
     pt.add_argument("action", choices=["status"], nargs="?", default="status")
 
@@ -80,6 +94,21 @@ def main(argv=None) -> int:
         return 0
 
     try:
+        if args.cmd == "burnin":
+            from .burnin import format_cycle, format_summary, run_burnin
+            sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
+            gpus = [int(g) for g in args.gpus.split(",")] if args.gpus else None
+            print(f"sdcwatch {__version__} burn-in: {args.hours:g} h, {args.cycle_minutes:g} min cycles, "
+                  f"sizes {', '.join(map(str, sizes))}, dtype {args.dtype}. Ctrl-C stops it with a summary.")
+            summary = run_burnin(args.hours, args.cycle_minutes * 60, sizes, args.dtype, args.patterns, args.backend,
+                                 args.device, gpus, args.keep_going, args.jsonl,
+                                 on_cycle=lambda rec, rep: print(format_cycle(rec, rep), flush=True))
+            print(format_summary(summary))
+            if args.json:
+                with open(args.json, "w") as fh:
+                    json.dump(summary.to_dict(), fh, indent=2)
+            return 1 if not summary.ok else (130 if summary.interrupted else 0)
+
         if args.cmd == "selftest":
             from .backends import get_backend
             devs = get_backend(args.backend, args.device).devices()

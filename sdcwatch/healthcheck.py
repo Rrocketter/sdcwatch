@@ -531,7 +531,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
               backend: str = "auto", device_type: Optional[str] = None,
               devices: Optional[List[int]] = None, threshold: Optional[float] = None,
               inject_on: Optional[int] = None, patterns: Optional[List[str]] = None,
-              sync_every: int = SYNC_EVERY, workers: str = "auto") -> Report:
+              sync_every: int = SYNC_EVERY, workers: str = "auto",
+              limits: Optional[Dict[str, float]] = None) -> Report:
     """Run the health check on every visible device (or the listed ones).
 
     threshold: checksum limit in fp32 noise units, for every pattern. None
@@ -542,6 +543,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     GPU after every run, as 0.1.x did (for speed comparisons).
     dtype: one of DTYPES, a comma-separated list of them, or "all". Every dtype
     runs in the same timed loop, with its own limits.
+    limits: a checksum limit per group ("dtype/pattern"), for example the limits
+    of an earlier Report, so several runs share the same limits. Not with threshold.
     workers: "process" runs each device in its own process, "thread" in a thread
     of this process. "auto" uses processes for two or more GPUs, where threads
     slow each other down, and threads otherwise.
@@ -553,6 +556,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     dtype = ",".join(dict.fromkeys(dtypes))
     if sync_every < 1:
         raise ValueError("sync_every must be 1 or more")
+    if limits is not None and threshold is not None:
+        raise ValueError("give threshold or limits, not both")
     if workers not in ("auto", "process", "thread"):
         raise ValueError(f"unknown workers {workers!r} (use auto, process or thread)")
     be = get_backend(backend, device_type)
@@ -574,7 +579,13 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     for g in groups:
         vals = sorted(noise[i][g] for i in noise)
         group_noise[g] = vals[len(vals) // 2] if vals else None
-    if threshold is None:
+    if limits is not None:
+        missing = [g for g in groups if g not in limits]
+        if missing:
+            raise ValueError(f"limits has no entry for {', '.join(missing)}")
+        limits = {g: float(limits[g]) for g in groups}
+        source = "fixed"
+    elif threshold is None:
         limits = {g: _calibrate({i: noise[i][g] for i in noise}) for g in groups}
         source = "calibrated"
     else:

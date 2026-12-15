@@ -1,0 +1,155 @@
+"""Burn-in: run the health check for hours, the way a new node should be tested.
+
+A burn-in is a series of check cycles, back to back. Each cycle is one run of
+the health check (every dtype and pattern by default) at one matrix size; the
+sizes take turns, so the GPU sees different memory and cache pressure. The
+first cycle at each size sets that size's limits from the clean noise, as the
+check always does, and later cycles at that size keep them: a GPU that drifts
+as it heats up cannot loosen its own limits.
+
+Each cycle writes one JSON line (optional), and the burn-in stops at the first
+failing cycle unless keep_going is set. Ctrl-C ends it with a summary of the
+cycles that finished.
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence
+
+from .healthcheck import PATTERNS, Report, format_report, run_check
+
+SIZES = (1024, 2048, 4096)
+
+
+@dataclass
+class BurninSummary:
+    cycles: int = 0
+    seconds: float = 0.0
+    interrupted: bool = False
+    failed_cycles: List[int] = field(default_factory=list)
+    first_failure: Optional[dict] = None  # cycle, seconds since start, failing devices and reasons
+    devices: Dict[int, dict] = field(default_factory=dict)  # per device: runs, failed cycles, sensor maxima
+
+    @property
+    def ok(self) -> bool:
+        return not self.failed_cycles
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["ok"] = self.ok
+        return d
+
+
+def _cycle_record(cycle: int, rep: Report, elapsed: float) -> dict:
+    return {
+        "cycle": cycle, "size": rep.size, "elapsed_s": round(elapsed, 1), "ok": rep.ok,
+        "dtype": rep.dtype, "patterns": rep.patterns, "limits": rep.limits, "limit_source": rep.threshold_source,
+        "devices": [{
+            "index": d.index, "name": d.name, "status": d.status, "runs": d.iterations,
+            "tflops": round(d.tflops, 2), "max_ratio": d.max_ratio,
+            "max_ratio_by_group": {g: s["max_ratio"] for g, s in d.by_pattern.items()},
+            "reasons": d.reasons, "sensors": d.sensors,
+        } for d in rep.devices],
+    }
+
+
+def _update(summary: BurninSummary, rec: dict) -> None:
+    for d in rec["devices"]:
+        s = summary.devices.setdefault(d["index"], {"name": d["name"], "runs": 0, "failed_cycles": 0,
+                                                     "max_temp_c": None, "max_power_w": None})
+        s["runs"] += d["runs"]
+        s["failed_cycles"] += d["status"] != "pass"
+        sens = d["sensors"] or {}
+        for key, out in (("temp_c", "max_temp_c"), ("power_w", "max_power_w")):
+            hi = (sens.get(key) or {}).get("max")
+            if hi is not None:
+                s[out] = hi if s[out] is None else max(s[out], hi)
+
+
+def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] = SIZES, dtype: str = "all",
+               patterns: Optional[List[str]] = None, backend: str = "auto", device_type: Optional[str] = None,
+               devices: Optional[List[int]] = None, keep_going: bool = False, jsonl: Optional[str] = None,
+               inject_on: Optional[int] = None, inject_cycle: Optional[int] = None,
+               on_cycle: Optional[Callable[[dict, Report], None]] = None) -> BurninSummary:
+    """Run check cycles until `hours` have passed (a cycle that has started is finished).
+
+    inject_on / inject_cycle (tests and demos): flip a bit on that device in that
+    cycle, as `sdcwatch selftest` does.
+    on_cycle(record, report) is called after each cycle.
+    """
+    if hours <= 0 or cycle_seconds <= 0 or not sizes:
+        raise ValueError("hours and cycle_seconds must be positive, and sizes not empty")
+    patterns = list(patterns or PATTERNS)
+    summary = BurninSummary()
+    limits: Dict[int, Dict[str, float]] = {}
+    start = time.time()
+    out = open(jsonl, "a") if jsonl else None
+    try:
+        while time.time() - start < hours * 3600:
+            cycle = summary.cycles
+            size = sizes[cycle % len(sizes)]
+            rep = run_check(seconds=cycle_seconds, size=size, dtype=dtype, backend=backend, device_type=device_type,
+                            devices=devices, patterns=patterns, limits=limits.get(size),
+                            inject_on=inject_on if cycle == inject_cycle else None)
+            if size not in limits and rep.ok:
+                limits[size] = dict(rep.limits)  # calibrated on a clean cycle: keep for this size
+            elapsed = time.time() - start
+            rec = _cycle_record(cycle, rep, elapsed)
+            summary.cycles += 1
+            _update(summary, rec)
+            if out is not None:
+                out.write(json.dumps(rec) + "\n")
+                out.flush()
+            if on_cycle is not None:
+                on_cycle(rec, rep)
+            if not rep.ok:
+                summary.failed_cycles.append(cycle)
+                if summary.first_failure is None:
+                    summary.first_failure = {
+                        "cycle": cycle, "size": size, "seconds_since_start": round(elapsed, 1),
+                        "devices": {d.index: d.reasons for d in rep.devices if d.status != "pass"}}
+                if not keep_going:
+                    break
+    except KeyboardInterrupt:
+        summary.interrupted = True
+    finally:
+        summary.seconds = time.time() - start
+        if out is not None:
+            out.close()
+    return summary
+
+
+def format_cycle(rec: dict, rep: Report) -> str:
+    """One line per passing cycle; the full report for a failing one."""
+    m, s = divmod(int(rec["elapsed_s"]), 60)
+    h, m = divmod(m, 60)
+    parts = [f"cycle {rec['cycle']:>3}  size {rec['size']:>5}  {h:d}:{m:02d}:{s:02d}"]
+    for d in rec["devices"]:
+        temp = ((d["sensors"] or {}).get("temp_c") or {}).get("max")
+        parts.append(f"GPU {d['index']} {d['status'].upper()} {d['tflops']:.1f} TFLOP/s"
+                     + (f" {temp:.0f}C" if temp is not None else ""))
+    line = "  ".join(parts)
+    return line if rep.ok else line + "\n" + format_report(rep)
+
+
+def format_summary(s: BurninSummary) -> str:
+    h = s.seconds / 3600
+    lines = ["", f"Burn-in: {s.cycles} cycles in {h:.2f} h" + (" (stopped early with Ctrl-C)" if s.interrupted else "")]
+    for i, d in sorted(s.devices.items()):
+        extra = []
+        if d["max_temp_c"] is not None:
+            extra.append(f"max {d['max_temp_c']:.0f} C")
+        if d["max_power_w"] is not None:
+            extra.append(f"max {d['max_power_w']:.0f} W")
+        lines.append(f"  GPU {i} {d['name']}: {d['runs']} runs, {d['failed_cycles']} failed cycles"
+                     + (", " + ", ".join(extra) if extra else ""))
+    if s.first_failure:
+        f = s.first_failure
+        lines.append(f"First failure: cycle {f['cycle']} (size {f['size']}), {f['seconds_since_start'] / 60:.1f} min "
+                     f"after the start, on GPU {', '.join(str(i) for i in f['devices'])}.")
+        lines.append("FAILED: at least one GPU computed a wrong result. See the cycle report above.")
+    elif s.cycles:
+        lines.append("PASSED: every cycle passed on every GPU.")
+    return "\n".join(lines)
