@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 (2026-12-14)
+
+More ways to stress the math, a faster loop, and a container image.
+
+- `--patterns`: new inputs for the check. `ones` (every output is exact), `alternating` (signs that cancel inside each dot product and across each row), `large` and `small` (exponents near the top and bottom of each dtype's range), and `denormal` (half the inputs subnormal). `random`, the old inputs, stays the default with the same bits. `--patterns all` runs every one.
+- `--dtype all`: checks bf16, fp16 and fp32 in the same run.
+- Each dtype and pattern now has its own checksum limit, set by the 0.1.1 rule (64x the clean noise of the median GPU, at most 8). A pattern with more clean noise can no longer loosen the limit for the others. The report prints a table of every limit.
+- `sdcwatch selftest` flips one bit in every dtype and pattern it runs, and passes only if the checksum catches each one. The flip now lands on the largest output of its row, so the result no longer depends on the value that happens to sit at a fixed position. It is still a flip that makes the output nearly vanish, the hard case: a limit as loose as the one in 0.1.0 would fail it. On the torch backend in bf16 and fp16, whose checksum only sees rounded outputs, the flip makes the output larger instead.
+- GPU temperature, SM and memory clocks, and power draw are recorded with each result, read through NVML once a second while the check runs. Install `nvidia-ml-py` (or `pip install "sdcwatch[nvml]"`) to get them. Without it, and on non-NVIDIA devices, the check runs the same and says why there are no readings. The readings are not part of the shared summary.
+- Faster check loop, about 1.4x on 3x RTX A4000 (29 to 30 TFLOP/s per GPU, against 20.7 for 0.1.1 on the same machine, in bf16). Results stay on the GPU and are read once every 32 runs instead of after every run, and with two or more GPUs each GPU runs in its own worker process. Every run is still checked against the same limit and the same reference output, and the outputs are bit-identical to 0.1.1.
+- A Dockerfile and a workflow that builds the image and runs the self-test in it. The image is not published yet.
+- Shared summary, schema 2: adds `patterns` and `limits`. `cross_gpu_flag` now comes from the vote itself, not from the reason text.
+- Fixed: after a check of several GPUs, `run_check` left the calling thread's current CUDA device on the last GPU, so a later Triton kernel call on `cuda:0` from the same thread failed. The device is now restored.
+- Backends can implement `checked_matmul_into()` to leave the ratio on the device. Backends that only implement `checked_matmul()` still work.
+
 ## 0.1.1 (2026-12-12)
 
 First run on real GPUs (3x RTX A4000): all 62 tests passed, and a 2 minute check passed on all three GPUs with no false alarms and bit-identical results across GPUs. It also found a bug, fixed here.

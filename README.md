@@ -69,7 +69,7 @@ flowchart LR
     V --> R["Report: PASS or FAIL for each GPU"]
 ```
 
-1. **Checksum.** The trick above, on every result.
+1. **Checksum.** The trick above, on every result. Each number format and input pattern gets its own limit.
 2. **Same answer every time.** The same inputs must give the exact same bits on every run. If an answer changes, something is wrong.
 3. **GPUs agree.** GPUs of the same model must give identical answers. If one disagrees with the others, it is named as the bad one. This catches a GPU that is wrong in the same way every time.
 
@@ -85,6 +85,8 @@ Dev  Model                           Runs  TFLOP/s  Worst ratio  Result
 ```
 
 "Worst ratio" is how far off the worst total was, in units of normal rounding noise. At the start, the check measures what a clean run looks like on your GPUs and sets the limit to 64 times that (never more than 8). On these GPUs the limit was about 0.06. A single flipped bit inside the multiply scores well above it.
+
+With `nvidia-ml-py` installed, each GPU's line is followed by its temperature, clock speeds and power draw during the run, so a GPU that fails while running hot or throttled is easy to spot.
 
 The command exits with `0` if every GPU passes, `1` if any fails, and `2` if it could not run. That makes it easy to plug into a scheduler or a node health script.
 
@@ -108,8 +110,10 @@ Yes. It was built so a cluster operator can try it without a security review.
 | Changes to the machine | None. No drivers, no kernel modules, no GPU resets |
 | Files written | None, unless you pass `--json` |
 | Network | Nothing is sent anywhere. Sharing is off unless you turn it on ([details](docs/TELEMETRY.md)) |
-| GPU memory | Well under 1 GB per GPU |
+| GPU memory | Well under 1 GB per GPU (about 1 GB with `--dtype all --patterns all`) |
 | Code to review | `sdcwatch/healthcheck.py` and `sdcwatch/backends/`, a few hundred lines |
+
+It also runs in a container: `docker build -t sdcwatch .`, then `docker run --rm --gpus all sdcwatch check`. This needs the NVIDIA Container Toolkit. The image is not published yet, so build it yourself.
 
 To run it every day at the lowest priority, so real jobs always come first, see [deploy/](deploy/) for a Kubernetes CronJob and a systemd timer.
 
@@ -153,11 +157,14 @@ For data-parallel training, `sdcwatch.distributed.ReplicaChecker` compares every
 | `--seconds 300` | How long to run (default 120) |
 | `--quick` | 15 second run |
 | `--gpus 0,1,2` | Check only these GPUs |
-| `--dtype fp32` | Number format: `bf16` (default on GPU), `fp16`, `fp32` |
+| `--dtype fp32` | Number format: `bf16` (default on GPU), `fp16`, `fp32`, or `all` for every one in the same run |
+| `--patterns all` | Input patterns: `random` (default), `ones`, `alternating`, `large`, `small`, `denormal`, a comma-separated list, or `all` |
 | `--backend torch` | Plain PyTorch, works on any device but is less sensitive |
 | `--device cpu` | Try it on a laptop |
 | `--json report.json` | Save the full report |
 | `--share` | Print an anonymous summary you can share |
+
+To record GPU temperature, clocks and power, install `nvidia-ml-py` (`pip install "sdcwatch[nvml]"`).
 
 ## Limits
 
@@ -178,7 +185,7 @@ Next up:
 
 1. Run on real fleets and measure false alarms over thousands of checks.
 2. Support AMD GPUs, then TPU and Trainium.
-3. More test patterns and a long stress mode for burn-in.
+3. A long stress mode for burn-in.
 4. Cover attention and the backward pass.
 
 ## Share your results
