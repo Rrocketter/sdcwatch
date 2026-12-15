@@ -46,3 +46,14 @@ class TritonBackend(Backend):
         y, *_ = ta.abft_linear(x, w, None, c, cabs, fault=acc_fault, config=cfg,
                                res=res, slot=0, bsum=zero, babs=zero)
         return y, float(res.item())
+
+    @torch.no_grad()
+    def checked_matmul_into(self, x: torch.Tensor, w: torch.Tensor, state: object, res: torch.Tensor,
+                            slot: int, fault: Optional[InjectedFault] = None) -> torch.Tensor:
+        c, cabs, _, zero = state
+        acc_fault = ta.AccFault(fault.row, fault.col, fault.bit, 1.0) if fault is not None else None
+        cfg = ta.INTERPRET_CONFIG if ta.INTERPRET else CHECK_CONFIG
+        # the kernel folds its worst row ratio into res[slot] with atomic_max: no sync
+        y, *_ = ta.abft_linear(x, w, None, c, cabs, fault=acc_fault, config=cfg,
+                               res=res, slot=slot, bsum=zero, babs=zero)
+        return y

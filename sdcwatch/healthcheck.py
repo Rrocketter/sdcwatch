@@ -39,6 +39,7 @@ DEFAULT_PATTERNS = ("random",)
 CALIBRATION_MARGIN = 64.0   # limit = this x the clean checksum noise measured at the start
 MAX_THRESHOLD = 8.0         # never looser than this
 MIN_THRESHOLD = 1e-4        # if clean runs are exact, still allow fp32 noise
+SYNC_EVERY = 32             # runs between reads of the results from the GPU
 
 # Power-of-two scale for x and w in the "large" and "small" patterns, per dtype. Exact,
 # so the mantissas are the same as in the random inputs. Picked so the outputs stay in
@@ -183,9 +184,10 @@ def _digest(y: torch.Tensor) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+def _bits_differ(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """0-d bool tensor on the device: True if any bit differs. Does not wait for the device."""
     iv = {torch.float32: torch.int32, torch.bfloat16: torch.int16, torch.float16: torch.int16}[a.dtype]
-    return torch.equal(a.view(iv), b.view(iv))
+    return (a.view(iv) != b.view(iv)).any()
 
 
 def _fault_site(case: Case, backend: str) -> InjectedFault:
@@ -233,7 +235,15 @@ def _inject_plan(cases: List[Case], backend: Backend) -> Dict[int, InjectedFault
 
 def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: float,
                 limits: Dict[str, float], inject: Dict[int, InjectedFault], size: int,
-                result: DeviceResult) -> None:
+                result: DeviceResult, sync_every: int = SYNC_EVERY) -> None:
+    """Run the cases in turn until the deadline, checking every run.
+
+    Every run's checksum ratio and repeat-test result stay on the GPU, in slot k
+    of two small buffers. The host reads both buffers once every sync_every runs
+    and only then counts failures. Waiting for the GPU after every run used to
+    leave it idle while Python launched the next one. Each run is still checked,
+    with the same limits.
+    """
     try:
         if dev.torch_device.type == "cuda":
             torch.cuda.set_device(dev.torch_device)
@@ -244,6 +254,30 @@ def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: 
         n = len(data)
         stats = {c.group: {"runs": 0, "max_ratio": 0.0, "checksum_failures": 0} for c in cases}
         golden: List[Optional[torch.Tensor]] = [None] * n
+        f32 = dict(device=dev.torch_device, dtype=torch.float32)
+        res = torch.zeros(sync_every, **f32)     # checksum ratio of each pending run
+        differs = torch.zeros(sync_every, **f32)  # 1 if a pending run's output changed
+        pending: List[int] = []                  # case index of each pending run
+
+        def read_pending() -> None:
+            k = len(pending)
+            if not k:
+                return
+            vals = torch.cat([res[:k], differs[:k]]).tolist()  # the one sync per batch
+            for p, ratio, changed in zip(pending, vals[:k], vals[k:]):
+                s = stats[cases[p].group]
+                s["runs"] += 1
+                s["max_ratio"] = max(s["max_ratio"], ratio)
+                result.max_ratio = max(result.max_ratio, ratio)
+                if not ratio <= limits[cases[p].group]:  # also true for NaN
+                    result.checksum_failures += 1
+                    s["checksum_failures"] += 1
+                if changed:
+                    result.repeat_mismatches += 1
+            pending.clear()
+            res.zero_()
+            differs.zero_()
+
         start = time.perf_counter()
         it = 0
         while True:
@@ -251,21 +285,19 @@ def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: 
             xd, wd, st = data[p]
             # second pass: every case already has its reference output
             fault = inject.get(p) if n <= it < 2 * n else None
-            y, ratio = backend.checked_matmul(xd, wd, st, fault)
-            s = stats[cases[p].group]
-            s["runs"] += 1
-            s["max_ratio"] = max(s["max_ratio"], ratio)
-            result.max_ratio = max(result.max_ratio, ratio)
-            if not ratio <= limits[cases[p].group]:  # also true for NaN
-                result.checksum_failures += 1
-                s["checksum_failures"] += 1
+            slot = len(pending)
+            y = backend.checked_matmul_into(xd, wd, st, res, slot, fault)
             if golden[p] is None:
                 golden[p] = y.clone()
-            elif not _same_bits(y, golden[p]):
-                result.repeat_mismatches += 1
+            else:
+                differs[slot] = _bits_differ(y, golden[p])
+            pending.append(p)
             it += 1
+            if len(pending) == sync_every:
+                read_pending()
             if it >= 2 * n and time.time() >= deadline:
                 break
+        read_pending()
         backend.synchronize(dev.torch_device)
         result.seconds = time.perf_counter() - start
         result.iterations = it
@@ -356,13 +388,16 @@ def _cross_device_vote(results: List[DeviceResult], labels: Optional[List[str]] 
 def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "bf16",
               backend: str = "auto", device_type: Optional[str] = None,
               devices: Optional[List[int]] = None, threshold: Optional[float] = None,
-              inject_on: Optional[int] = None, patterns: Optional[List[str]] = None) -> Report:
+              inject_on: Optional[int] = None, patterns: Optional[List[str]] = None,
+              sync_every: int = SYNC_EVERY) -> Report:
     """Run the health check on every visible device (or the listed ones).
 
     threshold: checksum limit in fp32 noise units, for every pattern. None
     (default) sets one limit per pattern group from the clean noise measured at
     the start (64x the median device, at most 8).
     patterns: names from PATTERNS (default: random only).
+    sync_every: runs between reads of the results from the GPU. 1 waits for the
+    GPU after every run, as 0.1.x did (for speed comparisons).
     dtype: one of DTYPES, a comma-separated list of them, or "all". Every dtype
     runs in the same timed loop, with its own limits.
     """
@@ -371,6 +406,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     if bad or not dtypes:
         raise ValueError(f"unknown dtype {dtype!r} (use all, or {', '.join(DTYPES)})")
     dtype = ",".join(dict.fromkeys(dtypes))
+    if sync_every < 1:
+        raise ValueError("sync_every must be 1 or more")
     be = get_backend(backend, device_type)
     devs = be.devices()
     if devices is not None:
@@ -403,7 +440,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     deadline = started + seconds
     threads = [threading.Thread(target=_run_device,
                                 args=(be, d, cases, deadline, limits, plan if inject_on == d.index else {},
-                                      size, r))
+                                      size, r, sync_every))
                for d, r in zip(devs, results) if d.index not in warm_errors]
     for r in results:
         if r.index in warm_errors:

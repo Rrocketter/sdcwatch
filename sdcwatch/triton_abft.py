@@ -111,7 +111,10 @@ if HAVE_TRITON:
     def _finite(v):
         return (v == v) & (tl.abs(v) < float("inf"))
 
-    @triton.jit
+    # slot only picks the res entry. Without do_not_specialize, Triton would compile
+    # separate kernels for slot 1 and for multiples of 16, and the health check's
+    # batched reads use slots 0 to 31, so those compiles would land in the timed loop.
+    @triton.jit(do_not_specialize=["slot"])
     def _abft_linear_kernel(
         x_ptr, w_ptr, b_ptr, y_ptr, c_ptr, cabs_ptr,
         part_ptr, outpart_ptr, exp_ptr, bound_ptr,

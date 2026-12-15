@@ -59,6 +59,20 @@ class Backend(ABC):
         ratio, or inf when the sums are not finite.
         """
 
+    def checked_matmul_into(self, x: torch.Tensor, w: torch.Tensor, state: object, res: torch.Tensor,
+                            slot: int, fault: Optional[InjectedFault] = None) -> torch.Tensor:
+        """Like checked_matmul, but write the ratio into res[slot] and return only y.
+
+        res is a zeroed fp32 vector on the device. A backend that can leave the
+        ratio on the device should override this and not wait for the device, so
+        the health check can read the ratios of many runs with one sync. This
+        default calls checked_matmul, which waits. A subclass that changes
+        checked_matmul must change this method too.
+        """
+        y, ratio = self.checked_matmul(x, w, state, fault)
+        res[slot] = ratio
+        return y
+
     def synchronize(self, device: torch.device) -> None:
         if device.type == "cuda":
             torch.cuda.synchronize(device)

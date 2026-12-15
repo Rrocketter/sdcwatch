@@ -43,6 +43,18 @@ class TorchBackend(Backend):
     @torch.no_grad()
     def checked_matmul(self, x: torch.Tensor, w: torch.Tensor, state: object,
                        fault: Optional[InjectedFault] = None) -> Tuple[torch.Tensor, float]:
+        y, r = self._checked(x, w, state, fault)
+        return y, float(r.item())
+
+    @torch.no_grad()
+    def checked_matmul_into(self, x: torch.Tensor, w: torch.Tensor, state: object, res: torch.Tensor,
+                            slot: int, fault: Optional[InjectedFault] = None) -> torch.Tensor:
+        y, r = self._checked(x, w, state, fault)
+        res[slot] = r  # stays on the device: no sync
+        return y
+
+    def _checked(self, x, w, state, fault):
+        """(y, worst ratio as a 0-d tensor on the device)."""
         c, cabs, acc = state
         prev = torch.backends.cuda.matmul.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = False  # the check assumes the dtype's own math
@@ -62,4 +74,4 @@ class TorchBackend(Backend):
                  + torch.finfo(torch.float32).eps * math.sqrt(n) * bound + 1e-30)
         r = (got - exp).abs() / scale
         r = torch.where(torch.isfinite(got), r, torch.full_like(r, float("inf")))
-        return y, float(r.max().item())
+        return y, r.max()
