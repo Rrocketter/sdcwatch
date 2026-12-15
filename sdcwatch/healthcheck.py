@@ -19,7 +19,12 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
+import pickle
 import platform
+import queue
+import subprocess
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -309,6 +314,139 @@ def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: 
         result.error = f"{type(e).__name__}: {e}"
 
 
+def _device_worker(send, recv, backend: str, device_type: Optional[str], index: int, size: int,
+                   dtypes: List[str], patterns: List[str], limits: Dict[str, float],
+                   inject: Dict[int, InjectedFault], sync_every: int) -> None:
+    """Run _run_device for one GPU in a worker process.
+
+    Threads share one Python interpreter lock, and the host work of a run (mostly
+    the Triton launch) is long enough that three GPU threads already wait on each
+    other: an RTX A4000 that does about 30 TFLOP/s on its own did about 13 with two
+    other GPUs in the same process. A process per GPU removes that wait.
+
+    The worker makes the inputs itself from the same seeds, so every process gets
+    the same bits without sending them through a pipe. It loads each case onto the
+    GPU and launches it once (the kernels were compiled by the warm-up, so this
+    only loads them), sends "ready", and starts when it receives the deadline. It
+    sends back its DeviceResult, at once if the setup failed.
+    """
+    result = DeviceResult(index, "")
+    try:
+        be = get_backend(backend, device_type)
+        dev = next(d for d in be.devices() if d.index == index)
+        result.name = dev.name
+        cases = make_cases(size, dtypes, patterns)
+        if dev.torch_device.type == "cuda":
+            torch.cuda.set_device(dev.torch_device)
+        scratch = torch.zeros(1, device=dev.torch_device)
+        for case in cases:
+            wd = case.w.to(dev.torch_device)
+            be.checked_matmul_into(case.x.to(dev.torch_device), wd, be.prepare(wd), scratch, 0)
+        be.synchronize(dev.torch_device)
+    except Exception as e:
+        result.error = f"{type(e).__name__}: {e}"
+        send(result)
+        return
+    send("ready")
+    _run_device(be, dev, cases, recv(), limits, inject, size, result, sync_every)
+    send(result)
+
+
+def _worker_main() -> None:
+    """Entry point of a worker process: arguments and the deadline come in on stdin
+    and messages go out on stdout, pickled. Anything else written to stdout, by a
+    library for example, is sent to stderr so it cannot end up in a message."""
+    out = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    inp = sys.stdin.buffer
+
+    def send(msg) -> None:
+        pickle.dump(msg, out)
+        out.flush()
+
+    _device_worker(send, lambda: pickle.load(inp), *pickle.load(inp))
+
+
+def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceResult], seconds: float,
+                      size: int, dtypes: List[str], patterns: List[str], limits: Dict[str, float],
+                      inject_on: Optional[int], plan: Dict[int, InjectedFault], sync_every: int,
+                      sensors: SensorLog) -> float:
+    """Run each device in a worker process and fill in results. Returns the start time.
+
+    The workers are started with subprocess and import only sdcwatch, from the
+    same place as this process. multiprocessing would run the caller's main
+    script again in each worker, which breaks scripts without a
+    `if __name__ == "__main__"` guard and scripts read from stdin.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmd = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+           "from sdcwatch.healthcheck import _worker_main; _worker_main()", root]
+    by_index = {r.index: r for r in results}
+    inbox: "queue.Queue" = queue.Queue()
+    EOF = object()
+
+    def read(i: int, stream) -> None:
+        try:
+            while True:
+                inbox.put((i, pickle.load(stream)))
+        except Exception:  # EOFError when the worker exits, or a broken message
+            inbox.put((i, EOF))
+
+    procs = {}
+    try:
+        for d in devs:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            procs[d.index] = p
+            pickle.dump((be.name, d.torch_device.type, d.index, size, dtypes, patterns, limits,
+                         plan if inject_on == d.index else {}, sync_every), p.stdin)
+            p.stdin.flush()
+            threading.Thread(target=read, args=(d.index, p.stdout), daemon=True).start()
+
+        def exited(i: int) -> str:
+            try:
+                code = procs[i].wait(10)
+            except subprocess.TimeoutExpired:
+                code = None
+            return f"worker process exited with code {code}"
+
+        starting, running = set(procs), set()
+        while starting:  # each worker first sends "ready", or its result if the setup failed
+            i, msg = inbox.get()
+            starting.discard(i)
+            if msg == "ready":
+                running.add(i)
+            elif msg is EOF:
+                by_index[i].error = exited(i)
+            else:
+                by_index[i].error = msg.error
+        started = time.time()
+        for i in running:
+            pickle.dump(started + seconds, procs[i].stdin)
+            procs[i].stdin.flush()
+        sensors.sample()
+        while running:  # sample the GPU sensors while the workers run
+            try:
+                i, msg = inbox.get(timeout=SENSOR_INTERVAL)
+            except queue.Empty:
+                sensors.sample()
+                continue
+            if i in running:
+                running.discard(i)
+                if msg is EOF:
+                    by_index[i].error = exited(i)
+                else:
+                    by_index[i].__dict__.update(msg.__dict__)
+            sensors.sample()
+    finally:
+        for p in procs.values():
+            try:
+                p.stdin.close()
+                p.wait(10)
+            except Exception:
+                p.kill()
+    return started
+
+
 def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tuple:
     """Run every case once per device, one device at a time, before the timed run.
 
@@ -393,7 +531,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
               backend: str = "auto", device_type: Optional[str] = None,
               devices: Optional[List[int]] = None, threshold: Optional[float] = None,
               inject_on: Optional[int] = None, patterns: Optional[List[str]] = None,
-              sync_every: int = SYNC_EVERY) -> Report:
+              sync_every: int = SYNC_EVERY, workers: str = "auto") -> Report:
     """Run the health check on every visible device (or the listed ones).
 
     threshold: checksum limit in fp32 noise units, for every pattern. None
@@ -404,6 +542,9 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     GPU after every run, as 0.1.x did (for speed comparisons).
     dtype: one of DTYPES, a comma-separated list of them, or "all". Every dtype
     runs in the same timed loop, with its own limits.
+    workers: "process" runs each device in its own process, "thread" in a thread
+    of this process. "auto" uses processes for two or more GPUs, where threads
+    slow each other down, and threads otherwise.
     """
     dtypes = list(DTYPES) if dtype == "all" else [t.strip() for t in dtype.split(",") if t.strip()]
     bad = [t for t in dtypes if t not in DTYPES]
@@ -412,6 +553,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     dtype = ",".join(dict.fromkeys(dtypes))
     if sync_every < 1:
         raise ValueError("sync_every must be 1 or more")
+    if workers not in ("auto", "process", "thread"):
+        raise ValueError(f"unknown workers {workers!r} (use auto, process or thread)")
     be = get_backend(backend, device_type)
     devs = be.devices()
     if devices is not None:
@@ -440,26 +583,33 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     known = [v for v in group_noise.values() if v is not None]
     clean_noise = max(known) if known else None
     plan = _inject_plan(cases, be)
-    started = time.time()
-    deadline = started + seconds
-    threads = [threading.Thread(target=_run_device,
-                                args=(be, d, cases, deadline, limits, plan if inject_on == d.index else {},
-                                      size, r, sync_every))
-               for d, r in zip(devs, results) if d.index not in warm_errors]
     for r in results:
         if r.index in warm_errors:
             r.error = warm_errors[r.index]
-    sensors = SensorLog.open([d for d in devs if d.index not in warm_errors])
+    ok_devs = [d for d in devs if d.index not in warm_errors]
+    if workers == "auto":
+        workers = "process" if len(ok_devs) > 1 and ok_devs[0].torch_device.type == "cuda" else "thread"
+    sensors = SensorLog.open(ok_devs)
     try:
-        for t in threads:
-            t.start()
-        sensors.sample()
-        while True:  # sample the GPU sensors while the checks run; NVML stays out of the checked loop
-            alive = [t for t in threads if t.is_alive()]
-            if not alive:
-                break
-            alive[0].join(SENSOR_INTERVAL)
+        if workers == "process":
+            started = _run_in_processes(be, ok_devs, results, seconds, size, dtype.split(","), patterns,
+                                        limits, inject_on, plan, sync_every, sensors)
+        else:
+            started = time.time()
+            deadline = started + seconds
+            threads = [threading.Thread(target=_run_device,
+                                        args=(be, d, cases, deadline, limits,
+                                              plan if inject_on == d.index else {}, size, r, sync_every))
+                       for d, r in zip(devs, results) if d.index not in warm_errors]
+            for t in threads:
+                t.start()
             sensors.sample()
+            while True:  # sample the GPU sensors while the checks run; NVML stays out of the checked loop
+                alive = [t for t in threads if t.is_alive()]
+                if not alive:
+                    break
+                alive[0].join(SENSOR_INTERVAL)
+                sensors.sample()
         for r in results:
             r.sensors = sensors.summary(r.index)
     finally:
