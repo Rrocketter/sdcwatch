@@ -3,6 +3,8 @@
 Torch backend tests run on CPU in a few seconds. The Triton tests run on a GPU,
 or on CPU with TRITON_INTERPRET=1.
 """
+import json
+
 import pytest
 import torch
 
@@ -154,3 +156,35 @@ def test_vote_sets_an_explicit_flag_and_names_the_case():
     _cross_device_vote(rs, ["bf16/random#0", "bf16/ones#0"])
     assert [r.vote_flagged for r in rs] == [False, False, True]
     assert rs[2].reasons == ["pattern bf16/ones#0: output differs from the other 2 GPUs of this model"]
+
+
+def test_dtype_all_checks_every_dtype_in_one_run():
+    rep = run_check(seconds=0.1, size=64, dtype="all", backend="torch", device_type="cpu")
+    assert rep.ok, format_report(rep)
+    assert rep.dtype == "bf16,fp16,fp32"
+    assert list(rep.limits) == ["bf16/random", "fp16/random", "fp32/random"]
+    assert len(rep.devices[0].digests) == len(rep.cases) == 12 and rep.cases[4] == "fp16/random#0"
+    hit = run_check(seconds=0.1, size=64, dtype="all", backend="torch", device_type="cpu", inject_on=0)
+    assert all(s["checksum_failures"] == 1 for s in hit.devices[0].by_pattern.values()), format_report(hit)
+    with pytest.raises(ValueError):
+        run_check(seconds=0.1, size=64, dtype="fp8", backend="torch", device_type="cpu")
+    assert run_check(seconds=0.1, size=64, dtype="fp32,bf16", backend="torch", device_type="cpu").dtype == "fp32,bf16"
+
+
+def test_cli_selftest_every_dtype_and_pattern(tmp_path, capsys):
+    out = tmp_path / "rep.json"
+    assert main(["selftest", "--backend", "torch", "--device", "cpu", "--seconds", "0.3", "--size", "64",
+                 "--dtype", "all", "--patterns", "all", "--json", str(out)]) == 0
+    assert f"in all {3 * len(PATTERNS)} patterns" in capsys.readouterr().out
+    data = json.loads(out.read_text())
+    assert data["dtype"] == "bf16,fp16,fp32" and len(data["limits"]) == 3 * len(PATTERNS)
+
+
+@pytest.mark.skipif(not HAVE_TRITON_DEVICE, reason="needs Triton on CUDA or TRITON_INTERPRET=1")
+def test_dtype_all_triton_backend():
+    rep = run_check(seconds=0.1, size=64, dtype="all", backend="triton", device_type="cpu",
+                    patterns=["random", "denormal"], inject_on=0)
+    d = rep.devices[0]
+    assert set(d.by_pattern) == {f"{t}/{p}" for t in DTYPES for p in ("random", "denormal")}
+    assert all(s["checksum_failures"] == 1 for s in d.by_pattern.values()), format_report(rep)
+    assert d.repeat_mismatches == 6 and d.status == "fail"

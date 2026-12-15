@@ -21,8 +21,9 @@ def _pattern_list(text: str) -> list:
 def _add_check_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seconds", type=float, default=120.0, help="time budget for the whole check (default 120)")
     p.add_argument("--quick", action="store_true", help="15 second check")
-    p.add_argument("--dtype", choices=["bf16", "fp16", "fp32"], default=None,
-                   help="default bf16 with the Triton backend, fp32 with the torch backend")
+    p.add_argument("--dtype", choices=["bf16", "fp16", "fp32", "all"], default=None,
+                   help="number format, or all to check every one in the same run "
+                        "(default bf16 with the Triton backend, fp32 with the torch backend)")
     p.add_argument("--size", type=int, default=None, help="matrix size (default 2048 on GPU, 256 on CPU)")
     p.add_argument("--backend", choices=["auto", "triton", "torch"], default="auto")
     p.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None, help="device type (default: auto)")

@@ -357,7 +357,14 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     (default) sets one limit per pattern group from the clean noise measured at
     the start (64x the median device, at most 8).
     patterns: names from PATTERNS (default: random only).
+    dtype: one of DTYPES, a comma-separated list of them, or "all". Every dtype
+    runs in the same timed loop, with its own limits.
     """
+    dtypes = list(DTYPES) if dtype == "all" else [t.strip() for t in dtype.split(",") if t.strip()]
+    bad = [t for t in dtypes if t not in DTYPES]
+    if bad or not dtypes:
+        raise ValueError(f"unknown dtype {dtype!r} (use all, or {', '.join(DTYPES)})")
+    dtype = ",".join(dict.fromkeys(dtypes))
     be = get_backend(backend, device_type)
     devs = be.devices()
     if devices is not None:
@@ -369,7 +376,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     if be.name == "triton" and devs[0].torch_device.type == "cpu":
         size = min(size, 128)  # Triton interpreter: correctness only
     patterns = list(patterns or DEFAULT_PATTERNS)
-    cases = make_cases(size, [dtype], patterns)
+    cases = make_cases(size, dtype.split(","), patterns)
     groups = list(dict.fromkeys(c.group for c in cases))
     results = [DeviceResult(d.index, d.name) for d in devs]
     warm_errors, noise = _warmup(be, devs, cases)
