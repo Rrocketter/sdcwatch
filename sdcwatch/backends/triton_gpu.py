@@ -16,6 +16,15 @@ from .base import Backend, DeviceInfo, InjectedFault
 
 # Fits every NVIDIA GPU from Ampere on, in bf16, fp16 and fp32.
 CHECK_CONFIG = ta.KernelConfig(64, 64, 32, 8, 4, 3)
+# AMD (experimental): num_stages 2 for Triton's AMD pipeliner. Digests from AMD
+# never match NVIDIA ones, which is fine: the vote only compares the same model.
+ROCM_CHECK_CONFIG = ta.KernelConfig(64, 64, 32, 8, 4, 2)
+
+
+def check_config() -> "ta.KernelConfig":
+    if ta.INTERPRET:
+        return ta.INTERPRET_CONFIG
+    return ROCM_CHECK_CONFIG if ta.is_rocm() else CHECK_CONFIG
 
 
 class TritonBackend(Backend):
@@ -41,7 +50,7 @@ class TritonBackend(Backend):
                        fault: Optional[InjectedFault] = None) -> Tuple[torch.Tensor, float]:
         c, cabs, res, zero = state
         acc_fault = ta.AccFault(fault.row, fault.col, fault.bit, 1.0) if fault is not None else None
-        cfg = ta.INTERPRET_CONFIG if ta.INTERPRET else CHECK_CONFIG
+        cfg = check_config()
         res.zero_()
         y, *_ = ta.abft_linear(x, w, None, c, cabs, fault=acc_fault, config=cfg,
                                res=res, slot=0, bsum=zero, babs=zero)
@@ -52,7 +61,7 @@ class TritonBackend(Backend):
                             slot: int, fault: Optional[InjectedFault] = None) -> torch.Tensor:
         c, cabs, _, zero = state
         acc_fault = ta.AccFault(fault.row, fault.col, fault.bit, 1.0) if fault is not None else None
-        cfg = ta.INTERPRET_CONFIG if ta.INTERPRET else CHECK_CONFIG
+        cfg = check_config()
         # the kernel folds its worst row ratio into res[slot] with atomic_max: no sync
         y, *_ = ta.abft_linear(x, w, None, c, cabs, fault=acc_fault, config=cfg,
                                res=res, slot=slot, bsum=zero, babs=zero)

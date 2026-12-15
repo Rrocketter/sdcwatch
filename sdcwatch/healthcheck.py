@@ -646,7 +646,9 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         host["triton"] = triton.__version__
     except Exception:
         pass
-    if torch.cuda.is_available():
+    if getattr(torch.version, "hip", None):
+        host["rocm"] = str(torch.version.hip)
+    elif torch.cuda.is_available():
         host["cuda"] = str(torch.version.cuda)
     return Report(__version__, be.name, dtype, size, seconds, max(limits.values()), started, host, results,
                   inject_on, clean_noise, source, patterns, [c.label for c in cases], limits, group_noise,

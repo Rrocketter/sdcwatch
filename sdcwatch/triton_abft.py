@@ -45,6 +45,11 @@ except Exception:  # pragma: no cover
 INTERPRET = os.environ.get("TRITON_INTERPRET", "0") == "1"
 
 
+def is_rocm() -> bool:
+    """True on a ROCm (AMD) build of PyTorch. ROCm GPUs show up as torch "cuda" devices."""
+    return bool(getattr(torch.version, "hip", None))
+
+
 def available(device: torch.device) -> bool:
     """True if the fused kernel can run on tensors on this device."""
     if not HAVE_TRITON:
@@ -84,6 +89,23 @@ FP32_GPU_CONFIGS = [  # fp32 IEEE/TF32 tiles use more registers and shared memor
     KernelConfig(128, 128, 16, 8, 8, 3),
     KernelConfig(32, 64, 32, 8, 2, 4),
     KernelConfig(64, 32, 32, 8, 2, 4),
+]
+# AMD (ROCm, experimental, not yet run on AMD hardware): a wavefront is 64 lanes on Instinct (32 on Radeon),
+# and Triton's AMD backend defaults to num_stages 2.
+ROCM_GPU_CONFIGS = [
+    KernelConfig(128, 128, 32, 8, 4, 2),
+    KernelConfig(128, 128, 64, 8, 8, 2),
+    KernelConfig(256, 128, 32, 8, 8, 2),
+    KernelConfig(128, 64, 32, 8, 4, 2),
+    KernelConfig(64, 128, 32, 8, 4, 2),
+    KernelConfig(64, 64, 32, 8, 4, 2),
+    KernelConfig(64, 64, 64, 8, 4, 2),
+]
+ROCM_FP32_GPU_CONFIGS = [
+    KernelConfig(64, 64, 32, 8, 4, 2),
+    KernelConfig(128, 64, 32, 8, 4, 2),
+    KernelConfig(64, 128, 32, 8, 4, 2),
+    KernelConfig(32, 64, 32, 8, 2, 2),
 ]
 INTERPRET_CONFIG = KernelConfig(64, 64, 64, 1, 1, 1)  # big tiles = fewer slow interpreter programs
 
@@ -363,7 +385,7 @@ def _launch_kernel(grid: int, ptrs: tuple, scalars: tuple, ints: tuple, consts: 
     same compiled kernel runs either way, so the bits do not change.
     """
     args = ptrs + scalars + ints + consts
-    if FAST_LAUNCH and not INTERPRET:
+    if FAST_LAUNCH and not INTERPRET and not is_rocm():  # direct launch is only tried on NVIDIA
         # per int: 1, divisible by 16, or other, and whether it needs 64 bits
         key = (ptrs[0].device.index, consts, cfg.num_warps, cfg.num_stages,
                tuple([p.dtype for p in ptrs]), tuple([p.data_ptr() & 15 == 0 for p in ptrs]),
@@ -446,7 +468,10 @@ def _pick_config(x, w, b, c, cabs, check, store_sum, input_precision, round_tf32
     if cfg is not None:
         return cfg
     from triton.testing import do_bench
-    cands = FP32_GPU_CONFIGS if x.dtype == torch.float32 else GPU_CONFIGS
+    if is_rocm():
+        cands = ROCM_FP32_GPU_CONFIGS if x.dtype == torch.float32 else ROCM_GPU_CONFIGS
+    else:
+        cands = FP32_GPU_CONFIGS if x.dtype == torch.float32 else GPU_CONFIGS
     best, best_t, errors = None, float("inf"), []
     for cfg in cands:
         try:
@@ -497,10 +522,12 @@ def abft_linear(x: torch.Tensor, w: torch.Tensor, b: Optional[torch.Tensor] = No
     if x.dtype != w.dtype:
         raise TypeError(f"x {x.dtype} and w {w.dtype} must match")
     is32 = x.dtype == torch.float32
-    round_tf32 = bool(tf32 and is32)
+    rocm = is_rocm()
+    round_tf32 = bool(tf32 and is32 and not rocm)
     # fp32: IEEE FMA math, or TF32 tensor cores on pre-rounded inputs. bf16/fp16:
-    # Triton's default (the setting only affects fp32 operands).
-    input_precision = "ieee" if (is32 and not round_tf32) else "tf32"
+    # Triton's default (the setting only affects fp32 operands). ROCm: always
+    # IEEE, because most AMD GPUs have no TF32 and Triton refuses "tf32" there.
+    input_precision = "ieee" if (rocm or (is32 and not round_tf32)) else "tf32"
     if config is None:
         config = _pick_config(x, w, b, c, cabs, check, store_sum, input_precision, round_tf32)
     return _launch(x, w, b, c, cabs, config, check, store_sum, fault, input_precision, round_tf32,
@@ -516,6 +543,7 @@ def round_tf32_torch(t: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def column_sums(w: torch.Tensor, tf32: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
     """fp32 column sums of w and |w| (sum over output features), as the kernel needs."""
+    tf32 = tf32 and not is_rocm()  # abft_linear never uses TF32 on ROCm either
     if w.device.type != "cpu" and not (tf32 and w.dtype == torch.float32):
         # Sum in fp32 without fp32 and |w| copies of w: about 4x faster, which
         # matters because the monitor redoes this for every weight after each
