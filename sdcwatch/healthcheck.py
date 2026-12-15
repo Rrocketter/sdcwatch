@@ -17,6 +17,7 @@ and changes nothing on the machine.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import platform
 import threading
@@ -325,16 +326,19 @@ def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tupl
     errors: Dict[int, str] = {}
     noise: Dict[int, Dict[str, float]] = {}
     for d in devs:
+        # torch.cuda.device() puts the caller's current device back afterwards. Triton
+        # launches on the current device, so leaving it on the last GPU broke later
+        # kernel calls on cuda:0 from the same thread.
+        on_device = torch.cuda.device(d.torch_device) if d.torch_device.type == "cuda" else contextlib.nullcontext()
         try:
-            if d.torch_device.type == "cuda":
-                torch.cuda.set_device(d.torch_device)
-            worst: Dict[str, float] = {}
-            for case in cases:
-                xd, wd = case.x.to(d.torch_device), case.w.to(d.torch_device)
-                _, ratio = backend.checked_matmul(xd, wd, backend.prepare(wd))
-                prev = worst.get(case.group, 0.0)
-                worst[case.group] = max(prev, ratio) if ratio == ratio else float("inf")
-            backend.synchronize(d.torch_device)
+            with on_device:
+                worst: Dict[str, float] = {}
+                for case in cases:
+                    xd, wd = case.x.to(d.torch_device), case.w.to(d.torch_device)
+                    _, ratio = backend.checked_matmul(xd, wd, backend.prepare(wd))
+                    prev = worst.get(case.group, 0.0)
+                    worst[case.group] = max(prev, ratio) if ratio == ratio else float("inf")
+                backend.synchronize(d.torch_device)
             noise[d.index] = worst
         except Exception as e:
             errors[d.index] = f"{type(e).__name__}: {e}"

@@ -170,3 +170,10 @@ def test_selftest_requires_the_checksum_to_catch_the_flip(capsys):
     assert main(["selftest", "--backend", "torch", "--device", "cpu", "--seconds", "0.3", "--size", "64",
                  "--threshold", "1e30"]) == 1
     assert "checksum missed" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 or more CUDA GPUs")
+def test_check_leaves_the_current_cuda_device_alone():
+    torch.cuda.set_device(0)
+    run_check(seconds=0.2, size=64, dtype="fp32", backend="torch", device_type="cuda")
+    assert torch.cuda.current_device() == 0
