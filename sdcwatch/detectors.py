@@ -128,8 +128,13 @@ class ABFTMonitor:
                 self._slots[key] = len(self._slots)
             self.state[name] = self._fused_state(m)
             m.forward = types.MethodType(lambda mod, x, name=name: self._fused_forward(name, mod, x), m)
-            self.handles.append(m.register_forward_hook(
-                lambda mod, inp, out, name=name: self._check_fused(name, mod, out)))
+            if self.check_store:
+                # The store check must see the output after every other forward hook
+                # (a fault injector, for example), so it runs in a hook. The default
+                # in-kernel check needs no hook: a module with hooks takes PyTorch's
+                # slower call path, which costs host time on every layer.
+                self.handles.append(m.register_forward_hook(
+                    lambda mod, inp, out, name=name: self._check_fused(name, mod, out)))
             return
         w = m.weight.detach()
         acc = torch.float64 if w.device.type == "cpu" else torch.float32
@@ -210,25 +215,39 @@ class ABFTMonitor:
         self._queue(name, self.name, r)
 
     # -------------------------------------------------------------- fused path
-    def _fused_forward(self, name: str, m: nn.Linear, x: torch.Tensor) -> torch.Tensor:
-        from .triton_abft import AccFault, abft_linear
+    def _kernel_kwargs(self, name: str, device: torch.device) -> dict:
+        """abft_linear keyword arguments for one layer, built once and reused.
+
+        Rebuilt when kernel_check changes or after remove(). Building the dict on
+        every call was a measurable part of the host time per layer.
+        """
         st = self.state[name]
-        K, N = m.in_features, m.out_features
-        x2 = x.reshape(-1, K)
-        fault = None
-        f = m.__dict__.get("_sdc_acc_fault")
-        if f is not None and not f.fired:
-            fault = AccFault(f.flat_index // N, f.flat_index % N, f.bit, f.kfrac)
-            f.fired = True
         chk = self.kernel_check
+        store = chk and self.check_store and bool(self.handles)
+        token = (chk, store, self.tf32)
+        cached = st.get("kw")
+        if cached is not None and cached[0] == token and (not chk or store or cached[1].get("res") is self._res):
+            return cached[1]
         kw = dict(c=st["c"] if chk else None, cabs=st["cabs"] if chk else None, check=chk,
-                  store_sum=chk and self.check_store, fault=fault, tf32=self.tf32)
-        inkernel = chk and not self.check_store
-        if inkernel:
+                  store_sum=store, tf32=self.tf32)
+        if chk and not store:
             # the matmul kernel compares the checksums itself and writes into self._res
             if self._res is None:
-                self._res = torch.zeros(len(self._slots), device=x.device, dtype=torch.float32)
+                self._res = torch.zeros(len(self._slots), device=device, dtype=torch.float32)
             kw.update(res=self._res, slot=self._slots[name], bsum=st["bsum"], babs=st["babs"])
+        st["kw"] = (token, kw)
+        return kw
+
+    def _fused_forward(self, name: str, m: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+        from .triton_abft import AccFault, abft_linear
+        N = m.out_features
+        x2 = x.reshape(-1, m.in_features)
+        kw = self._kernel_kwargs(name, x.device)
+        f = m.__dict__.get("_sdc_acc_fault")
+        if f is not None and not f.fired:
+            kw = dict(kw, fault=AccFault(f.flat_index // N, f.flat_index % N, f.bit, f.kfrac))
+            f.fired = True
+        inkernel = "res" in kw
         holder = {}
         w, b = m.weight, m.bias
         if torch.is_grad_enabled() and (x2.requires_grad or w.requires_grad):
@@ -236,18 +255,18 @@ class ABFTMonitor:
         else:
             y, *stats = abft_linear(x2, w.detach(), None if b is None else b.detach(), **kw)
             holder["stats"] = tuple(stats)
-        m._sdc_stats = "inkernel" if inkernel else holder["stats"]
+        if inkernel:  # already compared inside the matmul kernel
+            self._res_dirty = True
+            if not self.deferred:
+                self.flush()
+        elif kw["store_sum"]:
+            m.__dict__["_sdc_stats"] = holder["stats"]  # checked by the forward hook
         return y.view(*x.shape[:-1], N)
 
     @torch.no_grad()
     def _check_fused(self, name: str, m: nn.Linear, out: torch.Tensor) -> None:
         stats = m.__dict__.pop("_sdc_stats", None)
         if stats is None:
-            return
-        if isinstance(stats, str):  # compared inside the matmul kernel already
-            self._res_dirty = True
-            if not self.deferred:
-                self.flush()
             return
         # store check on: one small finalize launch folds this layer's checks into
         # self._res (raw ratios in fp32 noise units). Thresholds apply in flush().

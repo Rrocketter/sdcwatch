@@ -286,3 +286,49 @@ def test_flush_with_checks_off_does_not_fail():
     mon._res_dirty = True
     mon.flush()
     assert log.events == []
+
+
+@pytest.mark.skipif(ta.INTERPRET or not torch.cuda.is_available(), reason="the direct launch is GPU only")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_direct_launch_gives_the_same_bits_as_triton_dispatch(dtype, monkeypatch):
+    # odd offsets make pointers that are not 16-byte aligned: they must not reuse a
+    # kernel compiled for aligned pointers
+    for M, K, N, off in [(257, 96, 130, 1), (128, 64, 64, 0), (64, 128, 48, 3)]:
+        g = torch.Generator().manual_seed(M)
+        x = torch.randn(M * K + off, generator=g).to(DEV, dtype)[off:].view(M, K)
+        w = (torch.randn(N, K, generator=g) / K ** 0.5).to(DEV, dtype)
+        b = torch.randn(N, generator=g).to(DEV, dtype)
+        c, cabs = ta.column_sums(w)
+        bf = b.float()
+        for kw in (dict(), dict(fault=ta.AccFault(M // 3, N // 5, 28, 0.5)),
+                   dict(slot=2, bsum=bf.sum().reshape(1), babs=bf.abs().sum().reshape(1))):
+            outs = []
+            for fast in (False, True, True):  # the second fast call uses the cached kernel
+                monkeypatch.setattr(ta, "FAST_LAUNCH", fast)
+                res = torch.zeros(4, device=DEV)
+                extra = dict(res=res) if "slot" in kw else {}
+                out = ta.abft_linear(x, w, b, c, cabs, **kw, **extra)
+                outs.append([t for t in out if t is not None] + [res])
+            for other in outs[1:]:
+                assert all(torch.equal(p, q) for p, q in zip(outs[0], other)), (M, K, N, off, list(kw))
+    keys = list(ta._compiled)
+    assert len({k[5] for k in keys}) > 1  # aligned and unaligned pointers have separate entries
+
+
+def test_inkernel_monitor_adds_no_hooks_and_reuses_its_kernel_arguments():
+    m = torch.nn.Sequential(torch.nn.Linear(32, 16), torch.nn.Linear(16, 8)).to(DEV)
+    mon = ABFTMonitor(m, EventLog(), fused=True, deferred=True)
+    assert mon.handles == [] and not m[0]._forward_hooks
+    x = torch.randn(4, 32, device=DEV)
+    with torch.no_grad():
+        m(x)
+    kw = mon.state["0"]["kw"][1]
+    with torch.no_grad():
+        m(x)
+    assert mon.state["0"]["kw"][1] is kw
+    mon.kernel_check = False  # rebuilt when the settings change
+    with torch.no_grad():
+        m(x)
+    assert mon.state["0"]["kw"][1] is not kw and not mon.state["0"]["kw"][1]["check"]
+    store = ABFTMonitor(torch.nn.Linear(8, 8).to(DEV), EventLog(), fused=True, check_store=True)
+    assert len(store.handles) == 1

@@ -298,7 +298,7 @@ def finalize(part, exp, bound, bsum, babs, K: int, N: int, y2d=None, outpart=Non
     bsum = torch.as_tensor(bsum, device=part.device, dtype=torch.float32).reshape(1)
     babs = torch.as_tensor(babs, device=part.device, dtype=torch.float32).reshape(1)
     block_r = 64 if INTERPRET else 32
-    _abft_finalize_kernel[(triton.cdiv(M, block_r),)](
+    _abft_finalize_kernel[(-(-M // block_r),)](
         part, exp, bound, bsum, babs, y2d, outpart, res,
         M, npn, N, y2d.stride(0), y2d.stride(1),
         eps * math.sqrt(K + N), eps * math.sqrt(N), slot_acc, slot_store,
@@ -342,6 +342,45 @@ def _get_workspace(device, n_f32: int, n_cnt: int):
     return ws
 
 
+# Compiled kernels by specialization key, for launching without Triton's per-call
+# dispatch (see _launch_kernel). SDCWATCH_FAST_LAUNCH=0 turns this off.
+_compiled = {}
+FAST_LAUNCH = os.environ.get("SDCWATCH_FAST_LAUNCH", "1") != "0"
+
+
+def _launch_kernel(grid: int, ptrs: tuple, scalars: tuple, ints: tuple, consts: tuple, cfg: KernelConfig) -> None:
+    """Launch _abft_linear_kernel with its arguments in signature order.
+
+    Triton's JITFunction call binds the arguments, works out their specialization
+    and looks up the compiled kernel on every call. That is most of the host time
+    of a launch (about 100 us of 240 on a 2.2 GHz Xeon), and the monitor pays it
+    for every Linear layer. Here the first call for a specialization goes through
+    Triton as usual, which returns the compiled kernel; later calls with the same
+    key launch that kernel directly with CompiledKernel[grid](*args). The key
+    holds everything Triton specializes on: each pointer's dtype and 16-byte
+    alignment, and for each int whether it is 1, divisible by 16, and fits in 32
+    bits (slot is never specialized), plus the constexprs and the config. The
+    same compiled kernel runs either way, so the bits do not change.
+    """
+    args = ptrs + scalars + ints + consts
+    if FAST_LAUNCH and not INTERPRET:
+        # per int: 1, divisible by 16, or other, and whether it needs 64 bits
+        key = (ptrs[0].device.index, consts, cfg.num_warps, cfg.num_stages,
+               tuple([p.dtype for p in ptrs]), tuple([p.data_ptr() & 15 == 0 for p in ptrs]),
+               scalars[1] < 2 ** 31,
+               tuple([1 if v == 1 else (16 if v & 15 == 0 else 0) + (v >= 2 ** 31 or v < -2 ** 31) * 2
+                      for v in ints]))
+        kernel = _compiled.get(key)
+        if kernel is not None:
+            kernel[(grid, 1, 1)](*args)
+            return
+        kernel = _abft_linear_kernel[(grid,)](*args, num_warps=cfg.num_warps, num_stages=cfg.num_stages)
+        if hasattr(kernel, "function") and hasattr(kernel, "__getitem__"):
+            _compiled[key] = kernel
+        return
+    _abft_linear_kernel[(grid,)](*args, num_warps=cfg.num_warps, num_stages=cfg.num_stages)
+
+
 def _launch(x, w, b, c, cabs, cfg: KernelConfig, check: bool, store_sum: bool,
             fault: Optional[AccFault], input_precision: str, round_tf32: bool,
             res: Optional[torch.Tensor] = None, slot: int = 0, bsum=None, babs=None):
@@ -353,8 +392,9 @@ def _launch(x, w, b, c, cabs, cfg: KernelConfig, check: bool, store_sum: bool,
         x, w = x.float(), w.float()
         b = b.float() if b is not None else None
     y = torch.empty((M, N), device=x.device, dtype=x.dtype)
-    npn = triton.cdiv(N, cfg.block_n)
-    npm = triton.cdiv(M, cfg.block_m)
+    # -(-a // b) is ceil(a / b); triton.cdiv costs about 10 us per call on the host
+    npn = -(-N // cfg.block_n)
+    npm = -(-M // cfg.block_m)
     f32 = dict(device=x.device, dtype=torch.float32)
     finalize_in_kernel = check and res is not None
     cnt = y  # dummy
@@ -372,7 +412,7 @@ def _launch(x, w, b, c, cabs, cfg: KernelConfig, check: bool, store_sum: bool,
     if not finalize_in_kernel:
         res, bsum, babs = y, y, y  # unused dummies
     outpart = torch.empty((M, npn), **f32) if store_sum else y
-    n_k = triton.cdiv(K, cfg.block_k)
+    n_k = -(-K // cfg.block_k)
     if fault is not None:
         if not (0 <= fault.row < M and 0 <= fault.col < N and 0 <= fault.bit < 32):
             raise ValueError(f"fault {fault} out of range for output {M}x{N}")
@@ -380,19 +420,15 @@ def _launch(x, w, b, c, cabs, cfg: KernelConfig, check: bool, store_sum: bool,
     else:
         inj = (0, 0, 0, 0)
     eps = 1.1920928955078125e-07  # fp32 machine epsilon
-    _abft_linear_kernel[(npm * npn,)](
-        x, w, b if b is not None else w, y, c if c is not None else w, cabs if cabs is not None else w,
-        part, outpart, exp, bound,
-        cnt, res, bsum, babs, eps * math.sqrt(K + N), slot,
-        M, N, K,
-        x.stride(0), x.stride(1), w.stride(0), w.stride(1), y.stride(0), y.stride(1),
-        *inj,
-        HAS_BIAS=b is not None, CHECK=check, STORE_SUM=store_sum, FINALIZE=finalize_in_kernel,
-        INJECT=fault is not None,
-        ROUND_TF32=round_tf32, INPUT_PRECISION=input_precision, EMULATE_BF16=emulate,
-        BLOCK_M=cfg.block_m, BLOCK_N=cfg.block_n, BLOCK_K=cfg.block_k, GROUP_M=cfg.group_m,
-        num_warps=cfg.num_warps, num_stages=cfg.num_stages,
-    )
+    _launch_kernel(
+        npm * npn,
+        (x, w, b if b is not None else w, y, c if c is not None else w, cabs if cabs is not None else w,
+         part, outpart, exp, bound, cnt, res, bsum, babs),
+        (eps * math.sqrt(K + N), slot),
+        (M, N, K, x.stride(0), x.stride(1), w.stride(0), w.stride(1), y.stride(0), y.stride(1), *inj),
+        (b is not None, check, store_sum, finalize_in_kernel, fault is not None, round_tf32, input_precision,
+         emulate, cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m),
+        cfg)
     if emulate:
         y = y.to(out_dtype)
     if finalize_in_kernel or not check:
