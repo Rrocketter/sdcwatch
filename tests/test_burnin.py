@@ -77,3 +77,22 @@ def test_bad_arguments():
         bi.run_burnin(hours=0, **KW)
     with pytest.raises(ValueError):
         bi.run_burnin(hours=1, sizes=(), **KW)
+
+
+def test_sigterm_ends_with_a_summary_and_restores_the_handler(monkeypatch):
+    import os
+    import signal
+    real = bi.run_check
+    calls = []
+
+    def terminated_during_third_cycle(**kw):
+        calls.append(1)
+        if len(calls) == 3:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return real(**kw)
+
+    before = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(bi, "run_check", terminated_during_third_cycle)
+    s = bi.run_burnin(hours=1, cycle_seconds=0.1, sizes=(32,), **KW)
+    assert s.interrupted and s.cycles == 2 and s.ok
+    assert signal.getsignal(signal.SIGTERM) is before

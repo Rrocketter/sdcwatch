@@ -12,6 +12,7 @@ A cheaper in-run monitor, checks for the backward pass and attention, a burn-in 
 - AMD GPUs through ROCm, experimental: AMD tile configs, IEEE math for fp32 (most AMD GPUs have no TF32), and Triton's normal launch path. This has not run on AMD hardware. `scripts/run_v030_amd_check.sh` is the first test. Reports name the ROCm version (`rocm` in `host`) in place of `cuda`.
 - `FaultInjector` has two new fault kinds, `grad_input` and `grad_weight`, which flip a bit in the next backward pass.
 - The checksum vectors are built without fp32 and absolute-value copies of each weight, about 4x faster and bit-identical. This was most of the forward check's cost in training, where `refresh()` rebuilds them after every step.
+- Fixed: when the health check's parent process was stopped or killed (SIGTERM from a scheduler, SIGKILL), its GPU worker processes kept loading the GPUs until their deadline, which can be an hour away. Workers now stop as soon as the parent goes, and leave Ctrl-C to the parent, so Ctrl-C no longer prints a traceback from every worker. `sdcwatch burnin` treats SIGTERM like Ctrl-C and still prints its summary.
 - Fixed: `ABFTMonitor.flush()` failed when no fused check had run yet, which broke `benchmarks/profile_overhead.py --cuda-graph`.
 - The health check is unchanged: the same speed and the same output bits as 0.2.0.
 

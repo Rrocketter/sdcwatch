@@ -47,7 +47,10 @@ The request was all four roadmap items: cut the in-run monitor's cost, a burn-in
 
 - Each cycle is a normal `run_check`, so all its tests apply. Default cycle length 5 minutes, sizes 1024, 2048 and 4096 in turn, every dtype and pattern.
 - Limits per size, set on the first clean cycle at that size. If that first cycle fails, the next cycle at that size calibrates again.
-- Exit codes: 1 on a failure, 130 when stopped with Ctrl-C, else 0.
+- Exit codes: 1 on a failure, 130 when stopped with Ctrl-C or SIGTERM, else 0.
+- Stopping, tested on blpc1 with 3 GPU workers: Ctrl-C to the whole process group, SIGINT to the parent only, and SIGTERM to the parent only. Each ended in 1 to 3 s with exit code 130 and the summary, with no workers left and the GPU memory freed. Before the fix, SIGTERM to the parent left all three workers at 100% GPU until the end of their cycle, and a group Ctrl-C printed a traceback from each worker.
+- When testing this from a script, start Python with the default SIGINT handler: bash starts background jobs of a non-interactive script with SIGINT ignored, and Python then ignores Ctrl-C too.
+- An unplanned 1 hour burn-in (the Ctrl-C test lost its ssh link before it sent the signal) ran 44 cycles on all three GPUs, about 3.6 million runs each, up to 83 C, with no failures.
 - A cycle runs a little longer than its budget (2:15 for a 2 minute cycle on the A4000s), because each cycle runs its own warm-up before the timed part.
 
 ## AMD (ROCm)

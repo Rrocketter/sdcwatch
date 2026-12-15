@@ -23,6 +23,7 @@ import os
 import pickle
 import platform
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -356,15 +357,42 @@ def _worker_main() -> None:
     """Entry point of a worker process: arguments and the deadline come in on stdin
     and messages go out on stdout, pickled. Anything else written to stdout, by a
     library for example, is sent to stderr so it cannot end up in a message."""
+    # Ctrl-C goes to the whole process group. The parent handles it and closes
+    # our stdin, and _exit_when_parent_is_gone ends this process then.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     out = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)
     inp = sys.stdin.buffer
+    finished = threading.Event()
 
     def send(msg) -> None:
+        if not isinstance(msg, str):  # the DeviceResult, the last message
+            finished.set()
         pickle.dump(msg, out)
         out.flush()
 
-    _device_worker(send, lambda: pickle.load(inp), *pickle.load(inp))
+    def recv():
+        deadline = pickle.load(inp)
+        # The parent sends nothing more after the deadline, so stdin only reaches
+        # EOF when the parent closes it or dies. If it is stopped or killed
+        # (Ctrl-C, SIGTERM from a scheduler, SIGKILL), stop at once instead of
+        # loading the GPU until the deadline, which can be an hour away.
+        threading.Thread(target=_exit_when_parent_is_gone, args=(inp, finished), daemon=True).start()
+        return deadline
+
+    _device_worker(send, recv, *pickle.load(inp))
+    out.flush()
+    sys.stderr.flush()
+    # Exit without interpreter shutdown, which would wait for the lock that the
+    # watcher thread holds while it reads stdin.
+    os._exit(0)
+
+
+def _exit_when_parent_is_gone(inp, finished: threading.Event) -> None:
+    inp.read()
+    if not finished.is_set():
+        print("sdcwatch worker: the parent process stopped, so this worker stops too", file=sys.stderr, flush=True)
+    os._exit(0 if finished.is_set() else 3)
 
 
 def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceResult], seconds: float,

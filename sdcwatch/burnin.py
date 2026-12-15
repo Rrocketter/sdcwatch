@@ -14,6 +14,8 @@ cycles that finished.
 from __future__ import annotations
 
 import json
+import signal
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
@@ -86,6 +88,11 @@ def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] 
     limits: Dict[int, Dict[str, float]] = {}
     start = time.time()
     out = open(jsonl, "a") if jsonl else None
+    # SIGTERM (what systemd, Kubernetes and Slurm send to stop a job) ends the
+    # burn-in like Ctrl-C: the cycle stops, and the summary is still returned.
+    old_term = None
+    if threading.current_thread() is threading.main_thread():
+        old_term = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         while time.time() - start < hours * 3600:
             cycle = summary.cycles
@@ -118,6 +125,8 @@ def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] 
         summary.seconds = time.time() - start
         if out is not None:
             out.close()
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
     return summary
 
 
@@ -136,7 +145,8 @@ def format_cycle(rec: dict, rep: Report) -> str:
 
 def format_summary(s: BurninSummary) -> str:
     h = s.seconds / 3600
-    lines = ["", f"Burn-in: {s.cycles} cycles in {h:.2f} h" + (" (stopped early with Ctrl-C)" if s.interrupted else "")]
+    stopped = " (stopped early by Ctrl-C or SIGTERM)" if s.interrupted else ""
+    lines = ["", f"Burn-in: {s.cycles} cycles in {h:.2f} h{stopped}"]
     for i, d in sorted(s.devices.items()):
         extra = []
         if d["max_temp_c"] is not None:

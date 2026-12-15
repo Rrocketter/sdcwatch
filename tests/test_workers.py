@@ -86,3 +86,28 @@ def test_triton_process_workers_catch_the_flip():
     clean = run_check(workers="process", **kw)
     assert clean.ok, format_report(clean)
     assert clean.devices[0].digests == run_check(workers="thread", **kw).devices[0].digests
+
+
+def test_a_worker_stops_when_its_parent_is_gone():
+    # A killed parent closes the worker's stdin. The worker must stop at once,
+    # not keep the device busy until its deadline (here 10 minutes away).
+    import pickle
+    import time
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmd = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+           "from sdcwatch.healthcheck import _worker_main; _worker_main()", root]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        pickle.dump(("torch", "cpu", 0, 32, ["fp32"], ["random"], {"fp32/random": 1.0}, {}, 4), p.stdin)
+        p.stdin.flush()
+        assert pickle.load(p.stdout) == "ready"
+        pickle.dump(time.time() + 600, p.stdin)
+        p.stdin.flush()
+        time.sleep(1)
+        assert p.poll() is None  # running
+        p.stdin.close()  # what the kernel does when the parent dies
+        assert p.wait(timeout=60) == 3
+        assert b"parent process stopped" in p.stderr.read()
+    finally:
+        if p.poll() is None:
+            p.kill()
