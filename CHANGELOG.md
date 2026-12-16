@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Result sharing is now on by default once a results server is set. No server is set yet, so a normal run still sends nothing. Turn it off with `SDCWATCH_TELEMETRY=0`, `DO_NOT_TRACK=1`, or `sdcwatch telemetry off`. It stays off in CI. The first run that shares prints a one-line notice.
+- New `sdcwatch telemetry on` and `sdcwatch telemetry off`.
+- `server/`: the results collector (Cloudflare Worker + D1) and a private dashboard. It does not store IP addresses or request headers.
+
 ## 0.3.0 (2026-12-15)
 
 A cheaper in-run monitor, checks for the backward pass and attention, a burn-in mode, and experimental AMD support.

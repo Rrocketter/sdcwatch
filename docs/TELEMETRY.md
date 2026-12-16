@@ -1,19 +1,36 @@
 # Result sharing (telemetry)
 
-sdcwatch sends nothing anywhere by default.
+After a health check, sdcwatch can send a short anonymous summary of the run to the project's results server. The full list of fields is below, and nothing else is sent.
+
+Right now no results server is set in the code, so a normal run sends nothing. When the server goes live, sharing will be on by default, and the first run that shares prints a one-line notice that says how to turn it off.
 
 ## Why it exists
 
 Almost no data on how often GPUs fail silently is public, because the companies that have it do not want to talk about their fleets. If enough people share anonymous health check results, we can publish real failure rates by GPU model and age. That helps everyone pick hardware and plan checks.
 
-## How to turn it on
+## How to turn it off
+
+Any one of these turns it off:
+
+- `export SDCWATCH_TELEMETRY=0` (always wins, even over `--share`)
+- `export DO_NOT_TRACK=1` (the common cross-tool switch, also always wins)
+- `sdcwatch telemetry off` (saved in `~/.sdcwatch/config.json`; `sdcwatch telemetry on` undoes it)
+
+It is also off when the `CI` environment variable is set, so test pipelines do not report.
+
+To see the current setting and why: `sdcwatch telemetry`.
+
+## How to turn it on explicitly
 
 - For one run: `sdcwatch check --share`
-- For every run: `export SDCWATCH_TELEMETRY=1`
-- To force it off, even with `--share`: `export SDCWATCH_TELEMETRY=0`
-- To see the current setting: `sdcwatch telemetry`
+- For every run, even in CI: `export SDCWATCH_TELEMETRY=1`
+- To send to your own server: `export SDCWATCH_TELEMETRY_URL=https://...`
 
-There is no collection server yet. When sharing is on and `SDCWATCH_TELEMETRY_URL` is not set, sdcwatch prints the full summary instead of sending it, so you can read it and paste it into a GitHub issue yourself.
+With `--share` and no server set, sdcwatch prints the full summary instead of sending it, so you can read it and paste it into a GitHub issue yourself.
+
+## Where it goes
+
+The server code is in `server/` in this repo: a Cloudflare Worker with a D1 database. It stores the summary and the time it arrived. It does not store the sender's IP address or any request header, and request logging is off.
 
 ## What a shared summary contains
 

@@ -81,16 +81,18 @@ def main(argv=None) -> int:
     pb.add_argument("--jsonl", metavar="PATH", default=None, help="append one JSON line per cycle to this file")
     pb.add_argument("--json", metavar="PATH", default=None, help="write the summary as JSON")
 
-    pt = sub.add_parser("telemetry", help="show whether result sharing is on, and what it would send")
-    pt.add_argument("action", choices=["status"], nargs="?", default="status")
+    pt = sub.add_parser("telemetry", help="show or change anonymous result sharing (status, on, off)")
+    pt.add_argument("action", choices=["status", "on", "off"], nargs="?", default="status")
 
     args = ap.parse_args(argv)
 
     if args.cmd == "telemetry":
         from . import telemetry
-        on = telemetry.enabled()
-        print(f"Result sharing is {'ON' if on else 'OFF'} (SDCWATCH_TELEMETRY).")
-        print("It is off by default. See docs/TELEMETRY.md for exactly what a shared report contains.")
+        if args.action in ("on", "off"):
+            if not telemetry.write_config(telemetry=args.action == "on", notice_shown=True):
+                print(f"sdcwatch: could not write {telemetry.config_dir() / 'config.json'}", file=sys.stderr)
+                return 2
+        print(telemetry.status_text())
         return 0
 
     try:
@@ -140,9 +142,10 @@ def main(argv=None) -> int:
 
         rep = _run(args)
         from . import telemetry
-        if telemetry.enabled(args.share):
+        line = telemetry.maybe_share(rep, flag=args.share)
+        if line:
             print()
-            print(telemetry.share(rep))
+            print(line)
         return 0 if rep.ok else 1
     except RuntimeError as e:
         print(f"sdcwatch: {e}", file=sys.stderr)

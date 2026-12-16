@@ -76,7 +76,7 @@ def test_readings_keep_min_and_max_and_skip_unsupported_metrics(monkeypatch):
 def test_readings_reach_the_report_but_not_the_shared_summary(monkeypatch, tmp_path):
     fake = _fake_nvml()
     monkeypatch.setattr("sdcwatch.healthcheck.SensorLog.open", classmethod(lambda cls, devs: cls(fake, {0: "h"})))
-    monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path)
+    monkeypatch.setenv("SDCWATCH_HOME", str(tmp_path))
     rep = run_check(seconds=0.2, size=32, dtype="fp32", backend="torch", device_type="cpu")
     s = rep.devices[0].sensors
     assert s["samples"] >= 2 and s["temp_c"]["max"] > s["temp_c"]["min"]

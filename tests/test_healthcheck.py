@@ -102,14 +102,10 @@ def test_cli_check_and_selftest(tmp_path, capsys):
     assert "Self-test PASSED" in capsys.readouterr().out
 
 
-def test_telemetry_is_off_by_default_and_payload_is_anonymous(monkeypatch, tmp_path):
+def test_telemetry_payload_is_anonymous(monkeypatch, tmp_path):
     monkeypatch.delenv("SDCWATCH_TELEMETRY", raising=False)
     monkeypatch.delenv("SDCWATCH_TELEMETRY_URL", raising=False)
-    monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path)
-    assert telemetry.enabled() is False
-    assert telemetry.enabled(flag=True) is True
-    monkeypatch.setenv("SDCWATCH_TELEMETRY", "0")
-    assert telemetry.enabled(flag=True) is False  # the env opt-out always wins
+    monkeypatch.setenv("SDCWATCH_HOME", str(tmp_path))
     rep = run_check(seconds=0.2, size=32, dtype="fp32", backend="torch", device_type="cpu")
     p = telemetry.build_payload(rep)
     assert set(p) == {"schema", "install_id", "sdcwatch_version", "backend", "dtype", "size",
@@ -121,6 +117,7 @@ def test_telemetry_is_off_by_default_and_payload_is_anonymous(monkeypatch, tmp_p
     import socket
     assert socket.gethostname() not in text or socket.gethostname() in ("", "localhost")
     assert platform.node() not in text or platform.node() in ("", "localhost")
+    monkeypatch.setattr(telemetry, "DEFAULT_URL", None)
     msg = telemetry.share(rep)  # no URL set: prints instead of sending
     assert "no server is set" in msg
 
