@@ -19,6 +19,8 @@ sdcwatch selftest --quick   # breaks one result on purpose and shows that it get
 sdcwatch check              # 2 minute check of every GPU on this machine
 ```
 
+No pip on the machine? See [Run it without pip](#run-it-without-pip).
+
 > **Status: early.** Every number below comes from real runs on 3x RTX A4000. sdcwatch has not yet run on a large fleet, and its AMD support has not yet run on AMD hardware. If you run it on your GPUs, please [share your results](#share-your-results).
 
 ## How it works
@@ -113,9 +115,58 @@ Yes. It was built so a cluster operator can try it without a security review.
 | GPU memory | Well under 1 GB per GPU (about 1 GB with `--dtype all --patterns all`) |
 | Code to review | `sdcwatch/healthcheck.py` and `sdcwatch/backends/`, a few hundred lines |
 
-It also runs in a container: `docker build -t sdcwatch .`, then `docker run --rm --gpus all sdcwatch check`. This needs the NVIDIA Container Toolkit. The image is not published yet, so build it yourself.
+It also runs in a container. See [Run it without pip](#run-it-without-pip).
 
 To run it every day at the lowest priority, so real jobs always come first, see [deploy/](deploy/) for a Kubernetes CronJob and a systemd timer.
+
+## Run it without pip
+
+Many production machines have no pip, and installing packages on them is not allowed. You don't need pip on the GPU machine to run sdcwatch. There are two ways.
+
+### Option 1: copy the folder (machine already has PyTorch)
+
+sdcwatch is plain Python with no compiled parts. If the GPU machine already has PyTorch, copy the code over and run it in place. Nothing gets installed, and nothing outside the folder is touched.
+
+On any machine with internet access, get the code:
+
+```bash
+git clone https://github.com/Rrocketter/sdcwatch
+# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.0.tar.gz
+```
+
+Copy that folder to the GPU machine (scp, rsync, a shared filesystem). Then, from inside it:
+
+```bash
+PYTHONPATH=. python3 -m sdcwatch selftest --quick
+PYTHONPATH=. python3 -m sdcwatch check
+```
+
+What the GPU machine needs:
+
+- Python 3.10 or newer
+- PyTorch 2.1 or newer, built with CUDA (it already brings NumPy with it in most setups)
+- Triton for the fast kernel. CUDA builds of PyTorch on Linux include it. Without Triton, sdcwatch falls back to plain PyTorch on its own, or you can pick that with `--backend torch`.
+- Optional: `nvidia-ml-py` for temperature, clock and power readings. Without it the check still runs.
+
+Every flag in [Options](#options) works the same way here.
+
+### Option 2: a container
+
+```bash
+docker build -t sdcwatch .
+docker run --rm --gpus all sdcwatch check
+```
+
+This needs the NVIDIA Container Toolkit on the host. The image is not published yet, so build it yourself, on any machine with internet, and move it over with `docker save` and `docker load` if the GPU machine is offline.
+
+On HPC systems that use Apptainer (Singularity), turn the image into a `.sif` file and run it with `--nv`:
+
+```bash
+apptainer build sdcwatch.sif docker-daemon://sdcwatch:latest
+apptainer run --nv sdcwatch.sif check
+```
+
+The Dockerfile installs PyTorch from PyPI, which is set up for x86-64. On ARM nodes, such as Grace systems like GB200, use Option 1 with the PyTorch that is already on the machine.
 
 ## How it compares
 
