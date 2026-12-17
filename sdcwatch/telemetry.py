@@ -32,7 +32,7 @@ SCHEMA = 2  # 2: patterns, limits
 
 # The project's results server. None means no server yet: then a default run
 # sends nothing, and an explicit --share prints the summary instead.
-DEFAULT_URL: Optional[str] = None
+DEFAULT_URL: Optional[str] = "https://sdcwatch-telemetry.sdcwatch.workers.dev/v1/report"
 
 _OFF = ("0", "false", "off", "no")
 _ON = ("1", "true", "on", "yes")

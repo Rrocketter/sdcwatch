@@ -1,13 +1,15 @@
 name = "sdcwatch-telemetry"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
 
 [[d1_databases]]
 binding = "DB"
 database_name = "sdcwatch-telemetry"
 # Fill this in. Run `npx wrangler d1 create sdcwatch-telemetry` and paste the
 # database_id it prints here.
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "b08267c4-2d56-4eef-af9d-b70b2cbcd70b"
 
 # Keep request logs off. The collector should not keep any record of senders.
 [observability]

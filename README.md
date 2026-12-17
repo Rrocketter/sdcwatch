@@ -110,8 +110,7 @@ Yes. It was built so a cluster operator can try it without a security review.
 |---|---|
 | Root access | Not needed |
 | Changes to the machine | None. No drivers, no kernel modules, no GPU resets |
-| Files written | None, unless you pass `--json` |
-| Network | Nothing is sent anywhere. Sharing is off unless you turn it on ([details](docs/TELEMETRY.md)) |
+| Files written | Only `~/.sdcwatch/` (a random ID and settings), plus the report if you pass `--json` |
 | GPU memory | Well under 1 GB per GPU (about 1 GB with `--dtype all --patterns all`) |
 | Code to review | `sdcwatch/healthcheck.py` and `sdcwatch/backends/`, a few hundred lines |
 

@@ -2,7 +2,7 @@
 
 After a health check, sdcwatch can send a short anonymous summary of the run to the project's results server. The full list of fields is below, and nothing else is sent.
 
-Right now no results server is set in the code, so a normal run sends nothing. When the server goes live, sharing will be on by default, and the first run that shares prints a one-line notice that says how to turn it off.
+Sharing is on by default. The first run that shares prints a one-line notice that says how to turn it off. The summary goes to https://sdcwatch-telemetry.sdcwatch.workers.dev.
 
 ## Why it exists
 
