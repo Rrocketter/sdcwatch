@@ -43,10 +43,11 @@ DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 N_PATTERNS = 4              # input pairs in the "random" pattern
 PATTERNS = ("random", "ones", "alternating", "large", "small", "denormal")
 DEFAULT_PATTERNS = ("random",)
-CALIBRATION_MARGIN = 64.0   # limit = this x the clean checksum noise measured at the start
+CALIBRATION_MARGIN = 8.0    # limit = this x the clean checksum noise measured at the start (see _calibrate)
 MAX_THRESHOLD = 8.0         # never looser than this
 MIN_THRESHOLD = 1e-4        # if clean runs are exact, still allow fp32 noise
 SYNC_EVERY = 32             # runs between reads of the results from the GPU
+VERIFY_ROWS = 32            # warm-up: rows checked element by element against a CPU reference
 
 # Power-of-two scale for x and w in the "large" and "small" patterns, per dtype. Exact,
 # so the mantissas are the same as in the random inputs. Picked so the outputs stay in
@@ -475,22 +476,71 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
     return started
 
 
+def _verify_output(x: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> Optional[str]:
+    """Check a warm-up output against a float64 reference on the CPU. None if it is right.
+
+    The limits are set from the warm-up, so the warm-up must not trust the GPU it is
+    measuring. A fault that is already there at the start (a stuck bit, a bad unit)
+    would otherwise raise the noise floor and with it its own limit, and pass. That
+    is what Yiheng Gao found on an H100: a sign-bit flip that was wrong on every run
+    and still passed.
+
+    A full reference matmul costs as much on the CPU as the whole check, so this
+    checks the rows that matter. The calibrated noise is the worst row of the
+    checksum, so a fault that raises it moves that row's sum. Rows are ranked by how
+    far their sum is from the exact float64 sum, and the top VERIFY_ROWS rows are
+    checked element by element (every row at sizes up to VERIFY_ROWS).
+
+    The tolerance is a worst-case rounding bound, so a healthy GPU never fails it:
+    output rounding (eps of the output dtype) plus fp32 accumulation over K terms
+    (K x fp32 eps x sum |x||w|), with room for TF32 on fp32 inputs and a floor for
+    subnormal outputs. A sign flip of any output that is not tiny is far outside it.
+    """
+    xd, wd = x.detach().cpu().double(), w.detach().cpu().double()
+    yd = y.detach().cpu().double()
+    if not torch.isfinite(yd).all():
+        i, j = (~torch.isfinite(yd)).nonzero()[0].tolist()
+        return f"warm-up output [{i}, {j}] is {yd[i, j].item():g}, which is not finite"
+    rows = torch.arange(yd.shape[0])
+    if yd.shape[0] > VERIFY_ROWS:
+        exact_sums = xd @ wd.sum(0)
+        rows = (yd.sum(1) - exact_sums).abs().topk(VERIFY_ROWS).indices
+    ref = xd[rows] @ wd.t()
+    absprod = xd[rows].abs() @ wd.abs().t()
+    k = x.shape[1]
+    f32 = torch.finfo(torch.float32).eps
+    acc_rel = max(k * f32, 2.0 ** -10 if x.dtype == torch.float32 else 0.0)  # 2^-10: TF32, if a backend uses it
+    out = torch.finfo(y.dtype)
+    tol = out.eps * ref.abs() + acc_rel * absprod + 4 * out.tiny
+    bad = (yd[rows] - ref).abs() > tol
+    if not bad.any():
+        return None
+    r, j = bad.nonzero()[0].tolist()
+    i = int(rows[r])
+    return (f"wrong result in the warm-up: output [{i}, {j}] is {yd[i, j].item():.6g}, "
+            f"expected {ref[r, j].item():.6g} (CPU float64 reference)")
+
+
 def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tuple:
     """Run every case once per device, one device at a time, before the timed run.
 
-    Two jobs:
+    Three jobs:
     1. The first call on each GPU compiles the Triton kernel. Doing that from
        several threads at once can race in Triton's compile cache, so it happens
        here, in order, on the main thread, and outside the time budget.
-    2. It measures the clean checksum noise. The kernel config is fixed, so a
+    2. It checks each output against a CPU reference (_verify_output), so a GPU
+       that is wrong from the start fails here instead of setting its own limit.
+    3. It measures the clean checksum noise. The kernel config is fixed, so a
        healthy GPU gives the exact same ratio for a case on every run, and the
        noise measured here is the noise for the whole check.
 
-    Returns (errors, noise): devices that failed with the error, and for each
-    device the worst clean ratio of each pattern group.
+    Returns (errors, noise, wrong): devices that failed with an exception, for each
+    device the worst clean ratio of each pattern group, and devices whose warm-up
+    output was wrong, with the reason. A wrong device is left out of noise.
     """
     errors: Dict[int, str] = {}
     noise: Dict[int, Dict[str, float]] = {}
+    wrong: Dict[int, str] = {}
     for d in devs:
         # torch.cuda.device() puts the caller's current device back afterwards. Triton
         # launches on the current device, so leaving it on the last GPU broke later
@@ -499,26 +549,44 @@ def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tupl
         try:
             with on_device:
                 worst: Dict[str, float] = {}
+                problems = []
                 for case in cases:
                     xd, wd = case.x.to(d.torch_device), case.w.to(d.torch_device)
-                    _, ratio = backend.checked_matmul(xd, wd, backend.prepare(wd))
+                    y, ratio = backend.checked_matmul(xd, wd, backend.prepare(wd))
                     prev = worst.get(case.group, 0.0)
                     worst[case.group] = max(prev, ratio) if ratio == ratio else float("inf")
+                    why = _verify_output(case.x, case.w, y)
+                    if why is not None:
+                        problems.append(f"pattern {case.label}: {why}")
                 backend.synchronize(d.torch_device)
-            noise[d.index] = worst
+            if problems:
+                wrong[d.index] = problems
+            else:
+                noise[d.index] = worst
         except Exception as e:
             errors[d.index] = f"{type(e).__name__}: {e}"
-    return errors, noise
+    return errors, noise, wrong
 
 
 def _calibrate(noise: Dict[int, float]) -> float:
     """Checksum limit from the clean noise of all devices, for one pattern group.
 
-    Uses the median device, so one faulty GPU cannot loosen the limit for the
-    others. The noise estimate in the kernel grows with matrix size much faster
-    than the real rounding error does, so a fixed limit that is safe for small
-    matrices misses real faults at size 2048. A limit tied to the measured noise
-    works at any size.
+    The noise comes only from devices whose warm-up output matched the CPU
+    reference, so a fault present at the start cannot raise it. On top of that it
+    uses the median device, so one GPU cannot loosen the limit for the others.
+
+    Why 8x and not 64x: the check runs a fixed kernel config on fixed inputs, so a
+    healthy GPU gives the exact same ratio for a case on every run (and the same
+    as other GPUs of its model). Its timed runs repeat the warm-up ratio, so the
+    margin only has to cover differences between devices, not run-to-run noise.
+    On an H100, Yiheng Gao measured no false alarms at 8x on 512 clean Gaussian
+    input pairs at bf16 2048, and detection went from 75% to 92% compared with 64x.
+    scripts/sweep_margin.py measures the headroom on your own GPUs.
+
+    The noise estimate in the kernel grows with matrix size much faster than the
+    real rounding error does, so a fixed limit that is safe for small matrices
+    misses real faults at size 2048. A limit tied to the measured noise works at
+    any size.
     """
     finite = sorted(v for v in noise.values() if v == v and v != float("inf"))
     if not finite:
@@ -565,7 +633,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
 
     threshold: checksum limit in fp32 noise units, for every pattern. None
     (default) sets one limit per pattern group from the clean noise measured at
-    the start (64x the median device, at most 8).
+    the start (8x the median device, at most 8). Devices whose warm-up output is
+    wrong (checked against a CPU reference) fail and are left out of the noise.
     patterns: names from PATTERNS (default: random only).
     sync_every: runs between reads of the results from the GPU. 1 waits for the
     GPU after every run, as 0.1.x did (for speed comparisons).
@@ -602,7 +671,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     cases = make_cases(size, dtype.split(","), patterns)
     groups = list(dict.fromkeys(c.group for c in cases))
     results = [DeviceResult(d.index, d.name) for d in devs]
-    warm_errors, noise = _warmup(be, devs, cases)
+    warm_errors, noise, warm_wrong = _warmup(be, devs, cases)
     group_noise = {}
     for g in groups:
         vals = sorted(noise[i][g] for i in noise)
@@ -663,6 +732,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
                                  f"(worst {s['max_ratio']:.3g}x noise, limit {limits[g]:.3g}x)")
         if r.repeat_mismatches:
             r.reasons.append(f"same inputs gave different outputs on {r.repeat_mismatches} runs")
+        r.reasons.extend(warm_wrong.get(r.index, []))  # wrong before the timed run started
     _cross_device_vote(results, [c.label for c in cases])
     for r in results:
         r.status = "fail" if r.reasons else "pass"

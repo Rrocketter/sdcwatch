@@ -136,14 +136,14 @@ def test_warmup_reports_a_device_that_fails_and_keeps_the_others():
     be = Flaky("cpu")
     cpu = torch.device("cpu")
     devs = [DeviceInfo(0, "CPU", cpu), DeviceInfo(1, "CPU", cpu)]
-    errors, noise = _warmup(be, devs, make_cases(32, ["fp32"], ["random"])[:1])
-    assert list(errors) == [1] and "compile failed" in errors[1]
+    errors, noise, wrong = _warmup(be, devs, make_cases(32, ["fp32"], ["random"])[:1])
+    assert list(errors) == [1] and "compile failed" in errors[1] and not wrong
     assert list(noise) == [0] and noise[0]["fp32/random"] < 1.0
 
 
 def test_calibrated_limit_uses_the_median_device_and_stays_in_bounds():
     from sdcwatch.healthcheck import MAX_THRESHOLD, MIN_THRESHOLD, _calibrate
-    assert _calibrate({0: 1e-3, 1: 2e-3, 2: 5.0}) == pytest.approx(64 * 2e-3)  # one bad GPU does not loosen it
+    assert _calibrate({0: 1e-3, 1: 2e-3, 2: 5.0}) == pytest.approx(8 * 2e-3)  # one bad GPU does not loosen it
     assert _calibrate({0: 0.0}) == MIN_THRESHOLD
     assert _calibrate({0: 1.0}) == MAX_THRESHOLD
     assert _calibrate({}) == MAX_THRESHOLD
@@ -174,3 +174,64 @@ def test_check_leaves_the_current_cuda_device_alone():
     torch.cuda.set_device(0)
     run_check(seconds=0.2, size=64, dtype="fp32", backend="torch", device_type="cuda")
     assert torch.cuda.current_device() == 0
+
+
+class _StuckBackend(TorchBackend):
+    """A GPU that is wrong from the first call: the sign bit of one typical-size output
+    of row 5 is flipped on every run, so the repeat test and a single-GPU vote cannot
+    see it. This is the case Yiheng Gao reproduced on an H100."""
+
+    @staticmethod
+    def _stuck(x, w):
+        from sdcwatch.backends import InjectedFault
+        y = (x[5].double() @ w.double().t()).abs()
+        col = int((y - y.median()).abs().argmin())
+        return InjectedFault(5, col, 31 if x.dtype == torch.float32 else 15)
+
+    def checked_matmul(self, x, w, state, fault=None):
+        return super().checked_matmul(x, w, state, fault or self._stuck(x, w))
+
+    def checked_matmul_into(self, x, w, state, res, slot, fault=None):
+        y, r = self._checked(x, w, state, fault or self._stuck(x, w))
+        res[slot] = r
+        return y
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp32"])
+def test_a_fault_present_at_the_start_cannot_set_its_own_limit(monkeypatch, dtype):
+    import sdcwatch.healthcheck as hc
+    monkeypatch.setattr(hc, "get_backend", lambda name, device_type=None: _StuckBackend("cpu"))
+    rep = run_check(seconds=0.2, size=512, dtype=dtype, backend="torch", device_type="cpu")
+    d = rep.devices[0]
+    assert d.status == "fail", format_report(rep)
+    assert any("wrong result in the warm-up" in r and "[5, " in r for r in d.reasons), d.reasons
+    assert rep.noise[f"{dtype}/random"] is None  # the wrong GPU did not set the noise
+
+
+def test_warmup_reference_check_passes_every_clean_pattern():
+    """The worst-case tolerance must never fail a healthy device, in any dtype or pattern."""
+    from sdcwatch.backends import DeviceInfo
+    from sdcwatch.healthcheck import PATTERNS, _warmup, make_cases
+    cases = make_cases(256, ["bf16", "fp16", "fp32"], list(PATTERNS))
+    errors, noise, wrong = _warmup(TorchBackend("cpu"), [DeviceInfo(0, "CPU", torch.device("cpu"))], cases)
+    assert not errors and not wrong, wrong
+    assert set(noise[0]) == {c.group for c in cases}
+
+
+def test_reference_check_catches_a_sign_flip_and_names_the_output():
+    from sdcwatch.healthcheck import _verify_output, pattern_inputs
+    x, w = pattern_inputs("random", 512, "bf16")[0]
+    y = (x.float() @ w.float().t()).to(torch.bfloat16)
+    assert _verify_output(x, w, y) is None
+    y[300, 17] = -y[300, 17]
+    why = _verify_output(x, w, y)
+    assert why is not None and "[300, 17]" in why
+
+
+def test_calibrated_limit_is_tighter_than_64x():
+    from sdcwatch.healthcheck import CALIBRATION_MARGIN
+    rep = run_check(seconds=0.2, size=256, dtype="bf16", backend="torch", device_type="cpu")
+    g = "bf16/random"
+    assert rep.ok, format_report(rep)
+    assert rep.limits[g] == pytest.approx(min(8.0, CALIBRATION_MARGIN * rep.noise[g]))
+    assert CALIBRATION_MARGIN == 8.0

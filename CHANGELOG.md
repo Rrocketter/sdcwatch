@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: a fault that was there from the start of a check could set its own limit and pass. The warm-up measured the clean noise on the GPU it was checking, so an output that was wrong on every run raised the noise and the limit with it. Yiheng Gao found this on an H100 with a sign-bit flip. The warm-up now checks its outputs against a float64 reference on the CPU (every row at small sizes, else the 32 rows whose sums are furthest off) before it trusts them. A GPU that fails this is marked failed, with the output that was wrong, and its noise is not used.
+- The calibrated limit is now 8x the clean noise instead of 64x, still at most 8. On an H100 at bf16 2048, Yiheng Gao measured detection rising from 75% to 92% at 8x, with no false alarms on 512 clean input pairs. Healthy GPUs repeat their warm-up ratio exactly, so the margin only covers differences between GPUs. `scripts/sweep_margin.py` measures the headroom on your GPUs.
 - Result sharing is now on by default and goes to https://sdcwatch-telemetry.sdcwatch.workers.dev. Turn it off with `SDCWATCH_TELEMETRY=0`, `DO_NOT_TRACK=1`, or `sdcwatch telemetry off`. It stays off in CI. The first run that shares prints a one-line notice.
 - New `sdcwatch telemetry on` and `sdcwatch telemetry off`.
 - `server/`: the results collector (Cloudflare Worker + D1) and a private dashboard. It does not store IP addresses or request headers.

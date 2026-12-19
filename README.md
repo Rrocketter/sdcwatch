@@ -86,7 +86,7 @@ Dev  Model                           Runs  TFLOP/s  Worst ratio  Result
 2    NVIDIA RTX A4000              132334    18.95      0.00087  PASS
 ```
 
-"Worst ratio" is how far off the worst total was, in units of normal rounding noise. At the start, the check measures what a clean run looks like on your GPUs and sets the limit to 64 times that (never more than 8). On these GPUs the limit was about 0.06. A single flipped bit inside the multiply scores well above it.
+"Worst ratio" is how far off the worst total was, in units of normal rounding noise. At the start, the check measures what a clean run looks like on your GPUs and sets the limit to 8 times that (never more than 8). On these GPUs the limit was about 0.007. Before it measures, it checks the outputs of that first run against a reference computed on the CPU, so a GPU that is already wrong at the start fails instead of setting its own limit. A single flipped bit inside the multiply scores well above it.
 
 With `nvidia-ml-py` installed, each GPU's line is followed by its temperature, clock speeds and power draw during the run, so a GPU that fails while running hot or throttled is easy to spot.
 

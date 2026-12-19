@@ -29,7 +29,7 @@ def _add_check_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None, help="device type (default: auto)")
     p.add_argument("--gpus", default=None, help="comma-separated GPU indices to check (default: all visible)")
     p.add_argument("--threshold", type=float, default=None,
-                   help="checksum limit in fp32 noise units (default: 64x the clean noise measured at the start, at most 8)")
+                   help="checksum limit in fp32 noise units (default: 8x the clean noise measured at the start, at most 8)")
     p.add_argument("--patterns", type=_pattern_list, default=None, metavar="LIST",
                    help="input patterns: all, or a comma-separated list of " + ", ".join(PATTERN_NAMES)
                    + " (default: random)")
