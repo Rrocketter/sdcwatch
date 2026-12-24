@@ -1,6 +1,6 @@
 [project]
 name = "sdcwatch"
-version = "0.3.0"
+version = "0.3.1"
 description = "Find GPUs that compute wrong answers silently: a few-minute health check plus in-run detection for PyTorch"
 readme = "README.md"
 license = "Apache-2.0"

@@ -21,7 +21,7 @@ sdcwatch check              # 2 minute check of every GPU on this machine
 
 No pip on the machine? See [Run it without pip](#run-it-without-pip).
 
-> **Status: early.** Every number below comes from real runs on 3x RTX A4000. sdcwatch has not yet run on a large fleet, and its AMD support has not yet run on AMD hardware. If you run it on your GPUs, please [share your results](#share-your-results).
+> **Status: early.** The fault detection and overhead numbers below come from 3x RTX A4000. Clean checks have also passed on A100 and B200 GPUs (see [Which GPUs it has run on](#which-gpus-it-has-run-on)). sdcwatch has not yet caught a real faulty GPU: every fault so far was injected on purpose. It has not yet run on a large fleet, and its AMD support has not yet run on an AMD GPU. If you run it on your GPUs, please [share your results](#share-your-results).
 
 ## How it works
 
@@ -90,7 +90,9 @@ Dev  Model                           Runs  TFLOP/s  Worst ratio  Result
 
 With `nvidia-ml-py` installed, each GPU's line is followed by its temperature, clock speeds and power draw during the run, so a GPU that fails while running hot or throttled is easy to spot.
 
-The command exits with `0` if every GPU passes, `1` if any fails, and `2` if it could not run. That makes it easy to plug into a scheduler or a node health script.
+The last line of the report names what was tested, for example `All 3 GPUs passed.`
+
+The command exits with `0` if every GPU passes, `1` if any fails, and `2` if it could not run. If PyTorch sees no GPU, it tests nothing, exits with `2`, and says why, for example a CUDA build of PyTorch on a machine with AMD GPUs. It never falls back to the CPU on its own. That makes it easy to plug into a scheduler or a node health script.
 
 ## Results so far
 
@@ -101,6 +103,17 @@ Each test flipped one random bit inside the matrix multiply, the way a faulty ch
 The gray bars are the textbook way: check the answer after it is saved. In bf16 (the format most AI training uses) the saved answer is rounded so much that small faults hide in the rounding. Checking inside the multiply, before rounding, fixes that. Across all of these runs, a healthy GPU was never flagged (0 false alarms out of 100 clean runs per setting).
 
 In 3-GPU training, sdcwatch also named the right faulty GPU in 100 of 100 trials for large faults, and never blamed a healthy one.
+
+### Which GPUs it has run on
+
+| GPUs | What was run | Result | Source |
+|---|---|---|---|
+| 3x RTX A4000 | Fault injection, overhead, health checks, burn-in | The numbers on this page | The chart above and [NOTES-v0.3.0.md](NOTES-v0.3.0.md) |
+| 2x A100 80GB PCIe | 2 minute check (0.3.0) | Both passed, worst ratio 0.000855 | [Issue #1](https://github.com/Rrocketter/sdcwatch/issues/1) |
+| 8x B200 | 2 minute check (0.3.0) | All 8 passed, worst ratio 0.000778 | [Issue #2](https://github.com/Rrocketter/sdcwatch/issues/2) |
+| H100 | Injected faults, bf16 at size 2048, by Yiheng Gao | Lowering the limit from 64x to 8x the clean noise raised detection from 75% to 92%, with no false alarms on 512 clean input pairs | [CHANGELOG.md](CHANGELOG.md) |
+
+No AMD GPU has been tested yet. The one attempt so far had a CUDA build of PyTorch, so it only tested the CPU ([issue #3](https://github.com/Rrocketter/sdcwatch/issues/3)).
 
 ## Is it safe to run on my cluster?
 
@@ -130,7 +143,7 @@ On any machine with internet access, get the code:
 
 ```bash
 git clone https://github.com/Rrocketter/sdcwatch
-# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.0.tar.gz
+# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.1.tar.gz
 ```
 
 Copy that folder to the GPU machine (scp, rsync, a shared filesystem). Then, from inside it:
@@ -143,7 +156,7 @@ PYTHONPATH=. python3 -m sdcwatch check
 What the GPU machine needs:
 
 - Python 3.10 or newer
-- PyTorch 2.1 or newer, built with CUDA (it already brings NumPy with it in most setups)
+- PyTorch 2.1 or newer, built with CUDA for NVIDIA GPUs or with ROCm for AMD GPUs (it already brings NumPy with it in most setups)
 - Triton for the fast kernel. CUDA builds of PyTorch on Linux include it. Without Triton, sdcwatch falls back to plain PyTorch on its own, or you can pick that with `--backend torch`.
 - Optional: `nvidia-ml-py` for temperature, clock and power readings. Without it the check still runs.
 
@@ -243,7 +256,7 @@ It runs back-to-back check cycles of every number format and input pattern, with
 | `--dtype fp32` | Number format: `bf16` (default on GPU), `fp16`, `fp32`, or `all` for every one in the same run |
 | `--patterns all` | Input patterns: `random` (default), `ones`, `alternating`, `large`, `small`, `denormal`, a comma-separated list, or `all` |
 | `--backend torch` | Plain PyTorch, works on any device but is less sensitive |
-| `--device cpu` | Try it on a laptop |
+| `--device cpu` | Test the CPU, for example to try it on a laptop. Without this flag, a machine with no visible GPU exits with `2` |
 | `--json report.json` | Save the full report |
 | `--share` | Print an anonymous summary you can share |
 
@@ -251,7 +264,7 @@ To record GPU temperature, clocks and power, install `nvidia-ml-py` (`pip instal
 
 ## Limits
 
-- So far, faults are simulated by flipping single bits. Real faulty chips can be pickier, failing only on certain inputs. Data from real fleets is the biggest missing piece.
+- No real faulty GPU has been caught yet. So far, faults are simulated by flipping single bits. Real faulty chips can be pickier, failing only on certain inputs. Data from real fleets is the biggest missing piece.
 - Matrix multiplies are checked exactly. Attention is only sampled (see above), and the optimizer step is not checked.
 - The fast kernel targets NVIDIA GPUs. AMD GPUs are supported through ROCm since 0.3.0, but that support has not run on AMD hardware yet: [scripts/run_v030_amd_check.sh](scripts/run_v030_amd_check.sh) is the first test, and results are welcome. Other chips use the slower `torch` backend.
 

@@ -20,7 +20,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
-from .healthcheck import PATTERNS, Report, format_report, run_check
+from .healthcheck import PATTERNS, Report, device_label, format_report, run_check, verdict
 
 SIZES = (1024, 2048, 4096)
 
@@ -32,6 +32,7 @@ class BurninSummary:
     interrupted: bool = False
     failed_cycles: List[int] = field(default_factory=list)
     first_failure: Optional[dict] = None  # cycle, seconds since start, failing devices and reasons
+    device_type: str = "cuda"  # what was tested: cuda (also ROCm), mps or cpu
     devices: Dict[int, dict] = field(default_factory=dict)  # per device: runs, failed cycles, sensor maxima
 
     @property
@@ -48,6 +49,7 @@ def _cycle_record(cycle: int, rep: Report, elapsed: float) -> dict:
     return {
         "cycle": cycle, "size": rep.size, "elapsed_s": round(elapsed, 1), "ok": rep.ok,
         "dtype": rep.dtype, "patterns": rep.patterns, "limits": rep.limits, "limit_source": rep.threshold_source,
+        "device_type": rep.device_type,
         "devices": [{
             "index": d.index, "name": d.name, "status": d.status, "runs": d.iterations,
             "tflops": round(d.tflops, 2), "max_ratio": d.max_ratio,
@@ -58,6 +60,7 @@ def _cycle_record(cycle: int, rep: Report, elapsed: float) -> dict:
 
 
 def _update(summary: BurninSummary, rec: dict) -> None:
+    summary.device_type = rec["device_type"]
     for d in rec["devices"]:
         s = summary.devices.setdefault(d["index"], {"name": d["name"], "runs": 0, "failed_cycles": 0,
                                                      "max_temp_c": None, "max_power_w": None})
@@ -137,7 +140,7 @@ def format_cycle(rec: dict, rep: Report) -> str:
     parts = [f"cycle {rec['cycle']:>3}  size {rec['size']:>5}  {h:d}:{m:02d}:{s:02d}"]
     for d in rec["devices"]:
         temp = ((d["sensors"] or {}).get("temp_c") or {}).get("max")
-        parts.append(f"GPU {d['index']} {d['status'].upper()} {d['tflops']:.1f} TFLOP/s"
+        parts.append(f"{device_label(rep.device_type, d['index'])} {d['status'].upper()} {d['tflops']:.1f} TFLOP/s"
                      + (f" {temp:.0f}C" if temp is not None else ""))
     line = "  ".join(parts)
     return line if rep.ok else line + "\n" + format_report(rep)
@@ -153,13 +156,15 @@ def format_summary(s: BurninSummary) -> str:
             extra.append(f"max {d['max_temp_c']:.0f} C")
         if d["max_power_w"] is not None:
             extra.append(f"max {d['max_power_w']:.0f} W")
-        lines.append(f"  GPU {i} {d['name']}: {d['runs']} runs, {d['failed_cycles']} failed cycles"
+        lines.append(f"  {device_label(s.device_type, i)} {d['name']}: {d['runs']} runs, "
+                     f"{d['failed_cycles']} failed cycles"
                      + (", " + ", ".join(extra) if extra else ""))
+    result = verdict(s.device_type, len(s.devices), sum(d["failed_cycles"] > 0 for d in s.devices.values()))
     if s.first_failure:
         f = s.first_failure
         lines.append(f"First failure: cycle {f['cycle']} (size {f['size']}), {f['seconds_since_start'] / 60:.1f} min "
-                     f"after the start, on GPU {', '.join(str(i) for i in f['devices'])}.")
-        lines.append("FAILED: at least one GPU computed a wrong result. See the cycle report above.")
+                     f"after the start, on {', '.join(device_label(s.device_type, i) for i in f['devices'])}.")
+        lines.append(f"FAILED: {result} See the cycle report above.")
     elif s.cycles:
-        lines.append("PASSED: every cycle passed on every GPU.")
+        lines.append(f"PASSED: every cycle passed. {result}")
     return "\n".join(lines)

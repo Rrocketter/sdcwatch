@@ -98,6 +98,7 @@ class Report:
     limits: Dict[str, float] = field(default_factory=dict)  # checksum limit per pattern group
     noise: Dict[str, float] = field(default_factory=dict)   # clean noise (median device) per group
     sensors_note: Optional[str] = None  # why there are no GPU sensor readings, if there are none
+    device_type: str = "cuda"  # what was tested: cuda (also ROCm), mps or cpu
 
     @property
     def ok(self) -> bool:
@@ -750,7 +751,22 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         host["cuda"] = str(torch.version.cuda)
     return Report(__version__, be.name, dtype, size, seconds, max(limits.values()), started, host, results,
                   inject_on, clean_noise, source, patterns, [c.label for c in cases], limits, group_noise,
-                  sensors.note)
+                  sensors.note, devs[0].torch_device.type)
+
+
+def device_label(device_type: str, index: int) -> str:
+    return {"cpu": "CPU", "mps": "Apple GPU (MPS)"}.get(device_type, f"GPU {index}")
+
+
+def verdict(device_type: str, total: int, failed: int) -> str:
+    """The last word on a check. It names what was tested, so a CPU run cannot read as a GPU pass."""
+    if device_type in ("cpu", "mps"):
+        what = device_label(device_type, 0)
+    elif failed and total > 1:
+        what = f"{failed} of {total} GPUs"
+    else:
+        what = "1 GPU" if total == 1 else f"All {total} GPUs"
+    return f"{what} {'FAILED' if failed else 'passed'}." + (" No GPU was tested." if device_type == "cpu" else "")
 
 
 def format_report(rep: Report) -> str:
@@ -790,5 +806,6 @@ def format_report(rep: Report) -> str:
                      "once in each pattern." if len(rep.limits) > 1 else
                      f"Self-test: one bit was flipped on purpose on device {rep.injected_on}.")
     lines.append("")
-    lines.append("All devices passed." if rep.ok else "At least one device FAILED. See the reasons above.")
+    failed = sum(d.status != "pass" for d in rep.devices)
+    lines.append(verdict(rep.device_type, len(rep.devices), failed) + (" See the reasons above." if failed else ""))
     return "\n".join(lines)

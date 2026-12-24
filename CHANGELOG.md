@@ -1,7 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-24)
 
+A machine whose GPUs PyTorch cannot see no longer passes, and a GPU that is wrong from the start no longer sets its own limit.
+
+- Fixed: `check`, `selftest` and `burnin` tested the CPU when PyTorch saw no GPU, and `check` then printed "All devices passed." Cristian Di Pietrantonio hit this on a node with AMD MI250X GPUs and a CUDA build of PyTorch ([issue #3](https://github.com/Rrocketter/sdcwatch/issues/3)). The three commands now test nothing and exit with code 2 when there is no accelerator. The CPU is only tested with `--device cpu`. `run_check()` in Python still falls back to the CPU.
+- The error prints the torch version, `torch.version.cuda` and `torch.version.hip`. If the machine has an AMD GPU and PyTorch is a CUDA build, or the reverse, it says so and names the build to install.
+- On a Mac, the commands now test the Apple GPU (MPS) by default. They used to test the CPU unless `--device mps` was given.
+- The last line names what was tested: "All 4 GPUs passed.", "CPU passed. No GPU was tested.", "1 of 4 GPUs FAILED." The burn-in and self-test lines do the same, and burn-in no longer calls a CPU "GPU 0". Scripts that look for "All devices passed." should use the exit code. The JSON report has a new `device_type` field, which is not part of the shared summary.
+- `scripts/run_v030_amd_check.sh` works from any directory, stops at the start if pytest is missing, and says so when it is run without a clone of the repo.
+- README: it said every number came from RTX A4000s. It now says which results came from which GPUs.
 - Fixed: a fault that was there from the start of a check could set its own limit and pass. The warm-up measured the clean noise on the GPU it was checking, so an output that was wrong on every run raised the noise and the limit with it. Yiheng Gao found this on an H100 with a sign-bit flip. The warm-up now checks its outputs against a float64 reference on the CPU (every row at small sizes, else the 32 rows whose sums are furthest off) before it trusts them. A GPU that fails this is marked failed, with the output that was wrong, and its noise is not used.
 - The calibrated limit is now 8x the clean noise instead of 64x, still at most 8. On an H100 at bf16 2048, Yiheng Gao measured detection rising from 75% to 92% at 8x, with no false alarms on 512 clean input pairs. Healthy GPUs repeat their warm-up ratio exactly, so the margin only covers differences between GPUs. `scripts/sweep_margin.py` measures the headroom on your GPUs.
 - Result sharing is now on by default and goes to https://sdcwatch-telemetry.sdcwatch.workers.dev. Turn it off with `SDCWATCH_TELEMETRY=0`, `DO_NOT_TRACK=1`, or `sdcwatch telemetry off`. It stays off in CI. The first run that shares prints a one-line notice.

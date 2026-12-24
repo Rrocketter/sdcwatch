@@ -26,7 +26,8 @@ def _add_check_args(p: argparse.ArgumentParser) -> None:
                         "(default bf16 with the Triton backend, fp32 with the torch backend)")
     p.add_argument("--size", type=int, default=None, help="matrix size (default 2048 on GPU, 256 on CPU)")
     p.add_argument("--backend", choices=["auto", "triton", "torch"], default="auto")
-    p.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None, help="device type (default: auto)")
+    p.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None,
+                   help="device type (default: the GPUs PyTorch sees; the CPU is only tested with --device cpu)")
     p.add_argument("--gpus", default=None, help="comma-separated GPU indices to check (default: all visible)")
     p.add_argument("--threshold", type=float, default=None,
                    help="checksum limit in fp32 noise units (default: 8x the clean noise measured at the start, at most 8)")
@@ -75,7 +76,8 @@ def main(argv=None) -> int:
     pb.add_argument("--dtype", choices=["bf16", "fp16", "fp32", "all"], default="all")
     pb.add_argument("--patterns", type=_pattern_list, default=None, metavar="LIST", help="input patterns (default: all)")
     pb.add_argument("--backend", choices=["auto", "triton", "torch"], default="auto")
-    pb.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None, help="device type (default: auto)")
+    pb.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None,
+                    help="device type (default: the GPUs PyTorch sees; the CPU is only tested with --device cpu)")
     pb.add_argument("--gpus", default=None, help="comma-separated GPU indices (default: all visible)")
     pb.add_argument("--keep-going", action="store_true", help="do not stop at the first failing cycle")
     pb.add_argument("--jsonl", metavar="PATH", default=None, help="append one JSON line per cycle to this file")
@@ -96,6 +98,8 @@ def main(argv=None) -> int:
         return 0
 
     try:
+        from .hardware import resolve_device
+        args.device = resolve_device(args.device, args.backend)  # before any output: no accelerator, no check
         if args.cmd == "burnin":
             from .burnin import format_cycle, format_summary, run_burnin
             sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
@@ -113,6 +117,7 @@ def main(argv=None) -> int:
 
         if args.cmd == "selftest":
             from .backends import get_backend
+            from .healthcheck import device_label
             devs = get_backend(args.backend, args.device).devices()
             if args.gpus:
                 keep = {int(g) for g in args.gpus.split(",")}
@@ -125,15 +130,17 @@ def main(argv=None) -> int:
             hit = next((d for d in rep.devices if d.index == target), None)
             groups = list(rep.limits)
             missed = [g for g in groups if hit is None or not hit.by_pattern.get(g, {}).get("checksum_failures")]
+            where_run = device_label(rep.device_type, target)
+            cpu_note = " No GPU was tested." if rep.device_type == "cpu" else ""
             by_repeat = hit is not None and hit.repeat_mismatches > 0
             if flagged == [target] and not missed:
                 tests = "checksum" + (" and repeat test" if by_repeat else "")
                 where = f" in all {len(groups)} patterns" if len(groups) > 1 else ""
-                print(f"\nSelf-test PASSED: the flipped bit was caught by the {tests}{where} on device {target}, "
-                      "and no other device was flagged.")
+                print(f"\nSelf-test PASSED: the flipped bit was caught by the {tests}{where} on {where_run}, "
+                      f"and no other device was flagged.{cpu_note}")
                 return 0
             if flagged == [target]:
-                print(f"\nSelf-test FAILED: device {target} was flagged, but the checksum missed the flipped bit "
+                print(f"\nSelf-test FAILED: {where_run} was flagged, but the checksum missed the flipped bit "
                       f"in {', '.join(missed)} (only the repeat test caught it). "
                       "Please report this with the output above.")
                 return 1
