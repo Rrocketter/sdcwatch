@@ -276,15 +276,13 @@ def test_accumulator_fault_needs_fused_monitor():
 
 
 def test_flush_with_checks_off_does_not_fail():
-    # the CUDA graph benchmark marks results dirty after a replay, even with the
-    # kernel check off, when no result buffer exists
+    # no result buffer exists when every layer ran with the kernel check off
     m = torch.nn.Linear(32, 16).to(DEV)
     log = EventLog()
     mon = ABFTMonitor(m, log, fused=True, deferred=True)
     mon.kernel_check = False
     with torch.no_grad():
         m(torch.randn(4, 32, device=DEV))
-    mon._res_dirty = True
     mon.flush()
     assert log.events == []
 
@@ -465,3 +463,47 @@ def test_a_graph_replay_can_overlap_with_other_checked_layers():
     res_bad.zero_()
     bad.replay()
     assert res_bad.item() > layers[0][4]  # the check in a graph still works
+
+
+@pytest.mark.skipif(DEV.type != "cuda", reason="needs CUDA graphs")
+def test_flush_reads_the_results_of_a_replayed_graph():
+    """A replay runs no Python, so the monitor cannot know that there is something to read."""
+    model = torch.nn.Sequential(torch.nn.Linear(256, 256)).to(DEV, torch.bfloat16)
+    weight = model[0].weight.detach()
+    good = weight.clone()
+    x = torch.randn(256, 256, device=DEV, dtype=torch.bfloat16)
+    log = EventLog()
+    mon = ABFTMonitor(model, log, fused=True)
+
+    def capture():
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph):
+            model(x)
+        mon.flush()
+        return graph
+
+    def events(graph):
+        before = len(log.events)
+        graph.replay()
+        mon.flush()
+        return len(log.events) - before
+
+    mon.start_calibration()
+    with torch.no_grad():
+        model(x)
+    mon.finish_calibration()
+    graph = capture()
+    assert events(graph) == 0
+    weight[3, 5] += 100  # a weight goes bad in memory
+    assert events(graph) == 1
+    assert events(graph) == 1  # and again on the next replay
+    weight.copy_(good)
+    assert events(graph) == 0
+    weight.mul_(1.1)  # an optimizer step
+    mon.refresh(model)
+    assert events(graph) == 0  # the graph uses the new checksums
+    weight[3, 5] += 100
+    assert events(graph) == 1
+    weight[3, 5] -= 100
+    mon.refresh(model)
+    assert events(capture()) == 0

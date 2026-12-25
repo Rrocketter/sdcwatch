@@ -9,8 +9,16 @@ Save the matmul inputs of a real job and rerun them on every GPU.
 - New exit code 3 for `replay`: something was wrong or unclear, but no GPU was proven faulty. This covers a wrong output that did not reproduce. It is not a pass.
 - Needs the optional `safetensors` package: `pip install "sdcwatch[replay]"`. `check`, `selftest` and `burnin` do not need it and have not changed.
 - On three healthy RTX A4000s, 1,840 captures from small training and inference jobs in bf16, fp16 and fp32 all passed, including inputs that cancel almost completely. Faults injected once during a job ended as "wrong at capture", and a GPU made faulty during replay was named every time. No real faulty GPU has been replayed yet. `scripts/run_v040_gpu_check.sh` repeats all of this.
+
+## 0.3.3 (2026-12-25)
+
+Four fixes for jobs that use captured CUDA graphs with the fused monitor. Other jobs get the same results as before.
+
 - Fixed: replaying a captured CUDA graph could overwrite unrelated tensors on the GPU. If a larger checked layer ran after the capture, the monitor freed the scratch buffer the graph still pointed to, and PyTorch gave that memory to someone else. On an RTX A4000, one replay changed 49,168 values in other tensors. This affects 0.3.2 and earlier, and only jobs that use CUDA graphs with the fused monitor.
 - Fixed: a graph replay can now run at the same time as other checked layers, which was the known limit in 0.3.2. Layers in a graph take their scratch buffer from the graph's own memory instead of sharing one.
+- Fixed: `ABFTMonitor.flush()` skipped the results of a replayed CUDA graph unless a checked layer had also run outside the graph since the last flush. A job that only replayed graphs got no reports at all, whatever the GPU computed. `flush()` now always reads the results.
+- Fixed: `ABFTMonitor.refresh()` replaced the checksums a captured graph pointed to. Later replays read freed memory, which could raise false alarms or hide a fault. The checksums are now updated in place, so graphs stay valid after a weight update.
+- README: how to use the monitor with CUDA graphs. Only the fused monitor checks a replay.
 
 ## 0.3.2 (2026-12-25)
 

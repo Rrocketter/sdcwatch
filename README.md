@@ -143,7 +143,7 @@ On any machine with internet access, get the code:
 
 ```bash
 git clone https://github.com/Rrocketter/sdcwatch
-# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.2.tar.gz
+# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.3.tar.gz
 ```
 
 Copy that folder to the GPU machine (scp, rsync, a shared filesystem). Then, from inside it:
@@ -211,7 +211,7 @@ monitor.flush()
 print(log.events)                    # which layer, how far off
 ```
 
-In training, call `monitor.refresh(model)` after each optimizer step, because the weights change on purpose. Two more checks are opt-in:
+In training, call `monitor.refresh(model)` after each optimizer step, because the weights change on purpose. With captured CUDA graphs, use `fused=True`, since the other checks run in Python and a replay skips them. Call `flush()` on the stream that replayed the graph, after the replay. Two more checks are opt-in:
 
 ```python
 from sdcwatch import AttentionCheck
