@@ -1,11 +1,14 @@
 """scripts/run_v030_amd_check.sh finds the clone and checks for pytest before it starts.
 
-The script runs for real in a small fake clone, with a stand-in for Python that
-records how it was called. No GPU is used.
+The script runs for real in a small fake clone. Its Python is the real one, but
+with a sitecustomize module that records how it was called and exits. No GPU is
+used, and no file in tmp_path is executed, so this also works where /tmp is
+mounted noexec (many clusters).
 """
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,17 +31,20 @@ def clone(tmp_path):
 
 @pytest.fixture
 def run(tmp_path):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     calls = tmp_path / "calls.txt"
-    py = bin_dir / "fakepython"
-    py.write_text('#!/bin/sh\necho "$PWD|$*" >> "$CALLS"\n'
-                  'case "$*" in *pytest*) exit "$PYTEST_RC";; esac\nexit 0\n')
-    py.chmod(0o755)
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "sitecustomize.py").write_text(  # Python imports this at startup, before it runs anything
+        "import os, sys\n"
+        "args = ' '.join(sys.orig_argv[1:]).replace(chr(10), ' ')\n"
+        "with open(os.environ['CALLS'], 'a') as fh:\n"
+        "    fh.write(os.getcwd() + '|' + args + chr(10))\n"
+        "os._exit(int(os.environ['PYTEST_RC']) if 'pytest' in args else 0)\n")
 
-    def go(script, cwd, python=str(py), pytest_rc=0):
+    def go(script, cwd, python=sys.executable, pytest_rc=0):
         calls.write_text("")
-        env = dict(os.environ, HIP_VISIBLE_DEVICES="0", PYTHON=python, CALLS=str(calls), PYTEST_RC=str(pytest_rc))
+        env = dict(os.environ, HIP_VISIBLE_DEVICES="0", PYTHON=python, CALLS=str(calls), PYTEST_RC=str(pytest_rc),
+                   PYTHONPATH=str(stub))
         r = subprocess.run(["bash", str(script)], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
         return r, calls.read_text().splitlines()
     return go
@@ -82,5 +88,6 @@ def test_stops_at_once_without_pytest_and_keeps_old_results(clone, run, tmp_path
 
 
 def test_a_relative_python_path_works(clone, run, tmp_path):
-    r, calls = run(clone / "scripts" / NAME, cwd=clone, python="../bin/fakepython")
+    (tmp_path / "bin").symlink_to(os.path.dirname(sys.executable))  # the program itself is not in tmp_path
+    r, calls = run(clone / "scripts" / NAME, cwd=clone, python="../bin/" + os.path.basename(sys.executable))
     assert "ALL STEPS PASSED" in r.stdout and ran_in(calls, clone), r.stdout + r.stderr

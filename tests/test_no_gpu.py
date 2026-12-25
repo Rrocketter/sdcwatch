@@ -3,6 +3,8 @@
 torch and the hardware detection are mocked, so these run the same on a laptop,
 in CI and on a GPU machine.
 """
+import subprocess
+
 import pytest
 import torch
 
@@ -165,21 +167,21 @@ def test_gpu_vendors_from_pci(tmp_path, monkeypatch, devices, expected):
     assert hardware.gpu_vendors() == expected
 
 
-def tool(folder, name, script):
-    p = folder / name
-    p.write_text("#!/bin/sh\n" + script)
-    p.chmod(0o755)
-
-
-def test_gpu_vendors_asks_the_vendor_tools_when_pci_shows_nothing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answers, expected", [
+    ({"nvidia-smi": "No devices were found", "rocm-smi": "GPU[0]\t\t: Card Series: \t\tAMD Instinct MI250X"}, {"AMD"}),
+    ({"nvidia-smi": "GPU 0: NVIDIA A100 (UUID: GPU-1)", "rocm-smi": ""}, {"NVIDIA"}),
+    ({"nvidia-smi": "GPU 0: NVIDIA A100 (UUID: GPU-1)"}, {"NVIDIA"}),  # rocm-smi is not installed
+    ({}, set()),
+])
+def test_gpu_vendors_asks_the_vendor_tools_when_pci_shows_nothing(tmp_path, monkeypatch, answers, expected):
+    # The tools are mocked, not written to tmp_path and run: /tmp can be mounted noexec.
+    def run(cmd, **kw):
+        if cmd[0] not in answers:
+            raise FileNotFoundError(cmd[0])
+        return subprocess.CompletedProcess(cmd, 0, stdout=answers[cmd[0]], stderr="")
     monkeypatch.setattr(hardware, "PCI_DEVICES", str(tmp_path / "missing"))
-    monkeypatch.setenv("PATH", str(tmp_path))
-    tool(tmp_path, "nvidia-smi", "echo 'No devices were found'; exit 6\n")
-    tool(tmp_path, "rocm-smi", "echo 'GPU[0]		: Card Series: 		AMD Instinct MI250X'\n")
-    assert hardware.gpu_vendors() == {"AMD"}
-    tool(tmp_path, "nvidia-smi", "echo 'GPU 0: NVIDIA A100 (UUID: GPU-1)'\n")
-    tool(tmp_path, "rocm-smi", "exit 1\n")
-    assert hardware.gpu_vendors() == {"NVIDIA"}
+    monkeypatch.setattr(hardware.subprocess, "run", run)
+    assert hardware.gpu_vendors() == expected
 
 
 # --- the final line names what was tested ---
