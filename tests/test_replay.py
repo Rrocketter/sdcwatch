@@ -667,6 +667,20 @@ def test_fused_job_replays_both_paths_with_the_recorded_config(tmp_path, dtype):
     assert all({r.path for r in c.runs} == {"torch", "kernel"} for c in rep.captures)
 
 
+@interpreter
+def test_refresh_before_step_does_not_hide_corrupt_weights(tmp_path):
+    """refresh() updates the monitor's checksums in place, so a capture needs its own copy of the old ones."""
+    net = model()
+    mon = calibrated(net, fused=True)
+    with Capture(net, ["0"], tmp_path, monitor=mon) as cap:
+        flip_bit(net[0].weight.data, 3 * K + 4, 30)
+        net(batch())
+        mon.refresh(net)
+        cap.step()
+    rep = replay(tmp_path)
+    assert rep.captures[0].status == rp.WEIGHTS_CHANGED and rep.exit_code == 3, rp.format_replay(rep)
+
+
 @pytest.mark.skipif(not ta.HAVE_TRITON, reason="needs triton")
 def test_used_config_finds_what_the_tuner_chose_and_never_tunes(monkeypatch):
     import triton.testing

@@ -240,7 +240,7 @@ class Capture:
                 # copies: later in-place operations may overwrite both
                 x.detach().clone(), out.detach().clone(), _digest(m.weight.detach()),
                 None if m.bias is None else _digest(m.bias.detach()),
-                None if st is None else (st["c"] if fused else st[0]),
+                None if st is None else (st["c"].clone() if fused else st[0]),  # refresh() overwrites c
                 bool(self.monitor.tf32 if fused else torch.backends.cuda.matmul.allow_tf32),
                 not fused and out.is_cuda and split_sum_flag(out.dtype) is not None
                 and bool(getattr(torch.backends.cuda.matmul, split_sum_flag(out.dtype)))))
