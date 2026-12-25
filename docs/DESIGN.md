@@ -130,3 +130,21 @@ Yiheng Gao ran sdcwatch on an H100 next to V-ABFT and found two problems with th
 2. 64x had no false-alarm target behind it. At bf16 2048 on the H100, 8x raised detection from 75% to 92% with no false alarms on 512 clean Gaussian pairs. The check can afford 8x because its inputs and kernel config are fixed: a healthy GPU repeats its warm-up ratio exactly (every clean ratio in the 0.2.0 and 0.3.0 GPU runs equalled the warm-up noise), so the margin only covers differences between GPUs. `scripts/sweep_margin.py` measures that headroom on new hardware.
 
 Not changed yet: the noise estimate itself is a sum of |x||w|, which cannot see sign cancellation. In the health check this is harmless, since each limit is measured on the inputs it then checks. It matters for limits reused on other data, such as the in-run `ABFTMonitor`, which calibrates on clean batches and then checks new ones. V-ABFT models the rounding error from the mean and variance of the inputs instead, which accounts for cancellation. That is the planned next step.
+
+## 20. Replay the job's own inputs
+
+Synthetic patterns miss a unit that is only wrong for certain operands. `Capture` saves what a job really multiplied, and `sdcwatch replay` runs it again on every GPU.
+
+**Two triggers.** The monitor reads its results at `flush()`, long after the layer ran, so a mismatch trigger has to keep copies of the inputs and outputs on the GPU until the end of the step. The limit it triggers on scales with sum |x||w|. When x and w cancel, that sum is large compared with the output, and the limit is loose in the same proportion. Replay therefore reports the excess: how much larger sum |x||w| is than for Gaussian inputs with outputs of the same size. Captures taken every N steps do not depend on that limit.
+
+**The weights must be the ones that were used.** They are too large to copy on every step, so they are read in `step()`. A digest of their bits, taken in the forward pass, must still match. If the optimizer ran first, the capture is dropped and counted instead of being saved with weights that would make a healthy GPU look wrong.
+
+**When different bits count as a fault.** Within a replay, a GPU must repeat its own bits, and GPUs of one model must agree. The output saved by the job is held to the same standard only for the sdcwatch kernel, on the same GPU model with the same software versions. cuBLAS does not promise the same bits when a job uses several CUDA streams, so there a difference inside the rounding bound makes the result inconclusive, not failed.
+
+**Split sums.** By default PyTorch lets cuBLAS split a bf16 or fp16 matmul and add the parts in that dtype. On inputs that cancel, a healthy GPU can then fall outside the fp32 rounding bound. Replay sets the job's own flags again, and an output that only a split sum could explain is inconclusive, neither a failure nor a pass.
+
+**A fault that does not come back is not a pass.** It gets its own result and exit code 3. So does a capture replayed without the GPU it came from, and a mismatch that could not be saved. Exit code 1 is kept for a GPU that was caught during replay.
+
+**Capture must not hurt the job.** Files are written under a temporary name and renamed, so a killed job leaves nothing that replay would accept, and every file is checked against its SHA-256 when it is read. Errors inside capture are logged and counted, never raised.
+
+What it cannot see: inputs that were already wrong when they reached the layer, faults that need heat or a neighbouring job, copies between GPUs, and number formats the kernel does not support. NVFP4 would need the packed values and scales, and the serving library's own kernel to rerun them, because unpacking to bf16 tests different circuits.

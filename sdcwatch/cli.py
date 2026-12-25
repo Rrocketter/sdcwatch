@@ -1,4 +1,4 @@
-"""Command line: `sdcwatch check`, `sdcwatch selftest`, `sdcwatch burnin`, `sdcwatch telemetry`."""
+"""Command line: `sdcwatch check`, `sdcwatch selftest`, `sdcwatch burnin`, `sdcwatch replay`, `sdcwatch telemetry`."""
 from __future__ import annotations
 
 import argparse
@@ -83,6 +83,16 @@ def main(argv=None) -> int:
     pb.add_argument("--jsonl", metavar="PATH", default=None, help="append one JSON line per cycle to this file")
     pb.add_argument("--json", metavar="PATH", default=None, help="write the summary as JSON")
 
+    pr = sub.add_parser("replay", help="rerun matmul inputs saved from a real job on every GPU")
+    pr.add_argument("path", help="folder written by sdcwatch.Capture (subfolders are read too)")
+    pr.add_argument("--seconds", type=float, default=120.0,
+                    help="time for the repeated runs, shared by all captures (default 120)")
+    pr.add_argument("--device", choices=["cuda", "cpu", "mps"], default=None,
+                    help="device type (default: the GPUs PyTorch sees; the CPU is only tested with --device cpu)")
+    pr.add_argument("--gpus", default=None, help="comma-separated GPU indices (default: all visible)")
+    pr.add_argument("--json", metavar="PATH", default=None, help="also write the full report as JSON")
+    pr.set_defaults(backend="auto")
+
     pt = sub.add_parser("telemetry", help="show or change anonymous result sharing (status, on, off)")
     pt.add_argument("action", choices=["status", "on", "off"], nargs="?", default="status")
 
@@ -114,6 +124,22 @@ def main(argv=None) -> int:
                 with open(args.json, "w") as fh:
                     json.dump(summary.to_dict(), fh, indent=2)
             return 1 if not summary.ok else (130 if summary.interrupted else 0)
+
+        if args.cmd == "replay":  # never shared: captures and their results stay on this machine
+            from .replay import format_replay, run_replay
+            code = 2
+            try:
+                gpus = [int(g) for g in args.gpus.split(",")] if args.gpus else None
+                rep = run_replay(args.path, args.seconds, args.device, gpus)
+                code = rep.exit_code or 2  # until the end, so that a report that cannot be written is not a pass
+                print(format_replay(rep))
+                if args.json:
+                    with open(args.json, "w") as fh:
+                        json.dump(rep.to_dict(), fh, indent=2)
+                return rep.exit_code
+            except Exception as e:  # exit code 1 only ever means that a GPU failed
+                print(f"sdcwatch: {type(e).__name__ + ': ' if not isinstance(e, RuntimeError) else ''}{e}", file=sys.stderr)
+                return code
 
         if args.cmd == "selftest":
             from .backends import get_backend

@@ -32,9 +32,12 @@ class Event:
 class EventLog:
     def __init__(self) -> None:
         self.events: List[Event] = []
+        self.listeners: list = []  # called with each new event, also if the log is cleared later
 
     def add(self, e: Event) -> None:
         self.events.append(e)
+        for f in self.listeners:
+            f(e)
 
     def clear(self) -> None:
         self.events.clear()

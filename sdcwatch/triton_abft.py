@@ -491,6 +491,18 @@ def _pick_config(x, w, b, c, cabs, check, store_sum, input_precision, round_tf32
     return best
 
 
+def used_config(M: int, N: int, K: int, dtype: torch.dtype, store_sum: bool, tf32: bool,
+                device: torch.device) -> Optional[KernelConfig]:
+    """The config the tuner chose for an earlier checked call of this shape, or None. Never tunes."""
+    if INTERPRET:
+        return INTERPRET_CONFIG
+    round_tf32 = bool(tf32 and dtype == torch.float32 and not is_rocm())
+    for key, cfg in _tuned.items():
+        if key[:6] == (M, N, K, dtype, True, store_sum) and key[7:] == (round_tf32, device.index):
+            return cfg
+    return None
+
+
 def abft_linear(x: torch.Tensor, w: torch.Tensor, b: Optional[torch.Tensor] = None,
                 c: Optional[torch.Tensor] = None, cabs: Optional[torch.Tensor] = None,
                 check: bool = True, store_sum: bool = False, fault: Optional[AccFault] = None,

@@ -11,10 +11,11 @@ from .detectors import (  # noqa: E402
     ActivationStats,
 )
 from .attention import AttentionCheck  # noqa: E402
+from .capture import Capture  # noqa: E402
 
 __all__ = [
     "__version__",
     "Fault", "FaultInjector", "flip_bit", "random_fault", "output_sizes",
     "Event", "EventLog", "ABFTMonitor", "WeightFingerprint", "CanaryCheck", "ActivationStats",
-    "AttentionCheck",
+    "AttentionCheck", "Capture",
 ]

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (0.4.0)
+
+Save the matmul inputs of a real job and rerun them on every GPU.
+
+- `sdcwatch.Capture` saves the inputs, weights and output of chosen `nn.Linear` layers, every N steps or when a calibrated `ABFTMonitor` flags them. It writes safetensors and JSON, never pickle, and stays within a count, a size and a free-disk limit. A flagged capture can replace a scheduled one, never the reverse. An error while saving is counted and logged, and does not reach the job.
+- `sdcwatch replay DIR` reruns the captures on every GPU through plain PyTorch and the sdcwatch kernel, and checks them against a CPU float64 reference, against earlier runs, and against the other GPUs.
+- New exit code 3 for `replay`: something was wrong or unclear, but no GPU was proven faulty. This covers a wrong output that did not reproduce. It is not a pass.
+- Needs the optional `safetensors` package: `pip install "sdcwatch[replay]"`. `check`, `selftest` and `burnin` do not need it and have not changed.
+- Not yet run on an NVIDIA GPU.
+
 ## 0.3.1 (2026-12-24)
 
 A machine whose GPUs PyTorch cannot see no longer passes, and a GPU that is wrong from the start no longer sets its own limit.
