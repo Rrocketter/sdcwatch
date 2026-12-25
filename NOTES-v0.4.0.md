@@ -4,7 +4,7 @@ Capture and replay: what ran on real GPUs, what it showed, and what is still ope
 
 ## GPU run
 
-`scripts/run_v040_gpu_check.sh` ran on blpc1 on 2026-12-25 at commit c7a4364: 3x RTX A4000 (GPUs 0, 1 and 3; another user had a process on GPU 2), driver 595.58.03, torch 2.15.0+cu132, Triton 3.9.0, Python 3.11, safetensors 0.8.0. The run was limited to two CPU threads at the lowest priority, on a host with a load of about 18 on 40 cores. Every step exited with code 0. After 0.3.2 was merged and the CUDA graph fix below went in, the whole script ran again the same day at 3cea825: every step passed again, with the same counts for faults and healthy captures and costs within the ranges below. That run's test suite had 303 passed, 4 skipped.
+`scripts/run_v040_gpu_check.sh` ran on blpc1 on 2026-12-25 at commit c7a4364: 3x RTX A4000 (GPUs 0, 1 and 3; another user had a process on GPU 2), driver 595.58.03, torch 2.15.0+cu132, Triton 3.9.0, Python 3.11, safetensors 0.8.0. The run was limited to two CPU threads at the lowest priority, on a host with a load of about 18 on 40 cores. Every step exited with code 0. After 0.3.2 was merged and the CUDA graph fix below went in, the whole script ran again the same day at 3cea825: every step passed again, with the same counts for faults and healthy captures and costs within the ranges below. That run's test suite had 303 passed, 4 skipped. It ran a third time that day at 603c638, with all of 0.3.3 merged: every step passed, with the same counts and costs within the ranges below, and 304 tests passed, 5 skipped.
 
 - Test suite: 298 passed, 4 skipped.
 - One fault injected while a job ran, in fp32, bf16 and fp16, through plain PyTorch and through the kernel: 6 of 6 ended as WRONG AT CAPTURE with exit code 3.
@@ -37,9 +37,11 @@ The ranges are medians from several runs. On the medium model the monitor rows a
 - A weight that turned inf in memory passed the checksum comparison, because the tolerance became inf too.
 - A capture full of NaN could PASS. It is now INCONCLUSIVE.
 - Found while reviewing the 0.3.2 stream fix, and present in every release so far: a captured CUDA graph kept pointing at the monitor's shared scratch buffer after a larger layer had replaced it, so a replay wrote over other tensors. Layers in a graph now have their own buffer. The two tests for it fail on 0.3.2.
+- Found while merging 0.3.3, where `refresh()` started to update the checksums in place: calling `refresh()` between the forward pass and `cap.step()` made corrupted weights look unchanged. Capture now keeps its own copy of the checksums.
 
 ## Still open
 
+- A CUDA graph replay runs no Python, so capture has no inputs to save for it. If the monitor flags a replay, that is counted in `skipped.json` and logged, but nothing is captured.
 - No real faulty GPU has been captured or replayed. Every fault above was simulated.
 - One GPU model, one PyTorch version, one node.
 - The container image does not include `safetensors`, so it cannot run `replay`. Captures are readable by their owner only, and the image runs as another user, so that needs thought as well.
