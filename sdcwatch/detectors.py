@@ -200,7 +200,12 @@ class ABFTMonitor:
             if name not in self.state:
                 continue
             if self.fused:
-                self.state[name] = self._fused_state(m)
+                old, new = self.state[name], self._fused_state(m)
+                if all(old[k].shape == v.shape and old[k].device == v.device for k, v in new.items()):
+                    for k, v in new.items():  # in place: a captured CUDA graph keeps these addresses
+                        old[k].copy_(v)
+                else:
+                    self.state[name] = new
                 continue
             w = m.weight.detach()
             c, c_abs, b, acc, eps = self.state[name]

@@ -211,7 +211,7 @@ monitor.flush()
 print(log.events)                    # which layer, how far off
 ```
 
-In training, call `monitor.refresh(model)` after each optimizer step, because the weights change on purpose. If you replay captured CUDA graphs, capture them again after a `refresh()`: a graph keeps the old checksums and would report false alarms. Two more checks are opt-in:
+In training, call `monitor.refresh(model)` after each optimizer step, because the weights change on purpose. With captured CUDA graphs, use `fused=True`, since the other checks run in Python and a replay skips them. Call `flush()` on the stream that replayed the graph, after the replay. Two more checks are opt-in:
 
 ```python
 from sdcwatch import AttentionCheck

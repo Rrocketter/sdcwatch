@@ -501,5 +501,9 @@ def test_flush_reads_the_results_of_a_replayed_graph():
     assert events(graph) == 0
     weight.mul_(1.1)  # an optimizer step
     mon.refresh(model)
-    assert events(graph) == 1  # the graph keeps the old checksums
+    assert events(graph) == 0  # the graph uses the new checksums
+    weight[3, 5] += 100
+    assert events(graph) == 1
+    weight[3, 5] -= 100
+    mon.refresh(model)
     assert events(capture()) == 0
