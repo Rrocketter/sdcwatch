@@ -43,7 +43,8 @@ _log = logging.getLogger(__name__)
 FORMAT = 1
 MAX_LAYERS = 4
 MAX_HELD = 4           # calls kept per layer and step while waiting for the monitor's result
-MIN_FREE = 0.10        # share of the disk that always stays free
+MIN_FREE = 0.10        # share of the disk that always stays free,
+MIN_FREE_MAX = 10 ** 11  # but never more than this many bytes: a tenth of a large array is terabytes
 _OVERHEAD = 2048       # safetensors header and meta.json, for the size estimate
 _INT = {torch.float32: torch.int32, torch.float16: torch.int16, torch.bfloat16: torch.int16}
 
@@ -147,7 +148,7 @@ class Capture:
 
     Call step() once per step, after the forward (and backward) pass and before the
     optimizer. It flushes the monitor. At most max_captures captures and max_bytes
-    bytes are kept, and a tenth of the disk stays free. When there is no room, a
+    bytes are kept, and a tenth of the disk (at most 100 GB) stays free. When there is no room, a
     mismatch replaces the oldest scheduled capture, never the other way around.
     What was not saved is counted in .skipped, by reason.
 
@@ -389,8 +390,8 @@ class Capture:
                 why = f"{self.max_captures} captures are the limit"
             elif used + need > self.max_bytes:
                 why = f"{self.max_bytes} bytes are the limit"
-            elif free - need < MIN_FREE * total:
-                why = f"less than {MIN_FREE:.0%} of the disk would stay free"
+            elif free - need < min(MIN_FREE * total, MIN_FREE_MAX):
+                why = f"less than {MIN_FREE:.0%} of the disk (at most {MIN_FREE_MAX // 10 ** 9} GB) would stay free"
             else:
                 break
             if not victims:

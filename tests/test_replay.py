@@ -189,6 +189,21 @@ def test_byte_cap_and_free_space(tmp_path, monkeypatch):
     assert metas(tmp_path / "b") == [] and sum(cap.skipped.values()) == 1
 
 
+def test_a_huge_disk_that_is_nearly_full_still_has_room(tmp_path, monkeypatch):
+    """2.6 TB free of 28 TB is under a tenth, and more than enough."""
+    net = model()
+    monkeypatch.setattr(cap_mod, "_disk", lambda path: (28 * 10 ** 12, 26 * 10 ** 11))
+    with Capture(net, ["0"], tmp_path / "a", every=1) as cap:
+        net(batch())
+        cap.step()
+    assert len(metas(tmp_path / "a")) == 1 and not cap.skipped
+    monkeypatch.setattr(cap_mod, "_disk", lambda path: (28 * 10 ** 12, 10 ** 11))
+    with Capture(net, ["0"], tmp_path / "b", every=1) as cap:  # exactly the 100 GB that stay free
+        net(batch())
+        cap.step()
+    assert not metas(tmp_path / "b") and cap.skipped
+
+
 def test_a_full_disk_does_not_stop_the_job_and_leaves_nothing_replay_accepts(tmp_path, monkeypatch):
     def full(*a):
         raise OSError(28, "No space left on device")

@@ -272,7 +272,7 @@ GPUs are recognized by UUID, which older PyTorch versions do not report. There, 
 
 Exit code 3 is not a pass. A fault that comes and goes looks exactly like this.
 
-Captures contain model weights and activations, which can hold user data. They stay on the machine, readable by their owner only, and replay results are never shared. By default a folder holds at most 20 captures and 5 GiB, and a tenth of the disk always stays free. Give each rank its own folder, such as `captures/rank0`; `sdcwatch replay captures` reads them all.
+Captures contain model weights and activations, which can hold user data. They stay on the machine, readable by their owner only, and replay results are never shared. By default a folder holds at most 20 captures and 5 GiB, and a tenth of the disk, or 100 GB if that is less, always stays free. Give each rank its own folder, such as `captures/rank0`; `sdcwatch replay captures` reads them all.
 
 With `monitor=`, the inputs and outputs of the named layers stay in GPU memory until `cap.step()`, and each step waits for the GPU once. That cost has not been measured on NVIDIA GPUs yet.
 
