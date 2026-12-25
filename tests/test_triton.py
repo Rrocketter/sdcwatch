@@ -377,12 +377,20 @@ def test_two_streams_on_one_gpu_do_not_share_the_tile_counters():
 
 
 @pytest.mark.skipif(DEV.type != "cuda", reason="needs CUDA graphs")
-def test_a_captured_graph_reuses_the_warm_up_workspace():
-    """Memory allocated while a graph is captured would belong to the graph."""
+@pytest.mark.parametrize("side_stream", [False, True])
+def test_a_captured_graph_reuses_the_warm_up_workspace(side_stream, monkeypatch):
+    """Memory allocated while a graph is captured would belong to the graph.
+
+    make_graphed_callables warms up on a stream of its own.
+    """
+    monkeypatch.setattr(ta, "_workspace", {})
     x, w, _ = _rand(256, 128, 64, torch.bfloat16)
     c, cabs = ta.column_sums(w)
     res = torch.zeros(1, device=DEV)
-    ta.abft_linear(x, w, None, c, cabs, res=res)
+    torch.cuda.synchronize()
+    with torch.cuda.stream(torch.cuda.Stream() if side_stream else torch.cuda.default_stream()):
+        ta.abft_linear(x, w, None, c, cabs, res=res)
+    torch.cuda.synchronize()
     want, before = res.item(), {k: v[0].data_ptr() for k, v in ta._workspace.items()}
     res.zero_()
     graph = torch.cuda.CUDAGraph()

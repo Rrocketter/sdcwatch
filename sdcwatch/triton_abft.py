@@ -353,9 +353,12 @@ def _get_workspace(device, n_f32: int, n_cnt: int):
     at zero, and kernels on one stream run in order, so one buffer serves all
     layers. Kernels on two streams can overlap, so each stream has its own: with
     a shared buffer they compared each other's sums and left the counters above
-    zero, which turned the check off without a word. It only grows (never
-    reallocated during CUDA graph capture if a warm-up pass ran first: a capture
-    runs on a stream of its own, and uses the default stream's buffer).
+    zero, which turned the check off without a word. It only grows.
+
+    A CUDA graph capture uses the default stream's buffer. Memory allocated during
+    a capture belongs to the graph, so a warm-up pass on any stream makes that
+    buffer large enough first. Graphs therefore still share it: replaying one
+    while other checked layers run on another stream is not safe.
     """
     key = device
     if device.type == "cuda":
@@ -364,6 +367,9 @@ def _get_workspace(device, n_f32: int, n_cnt: int):
             key = (device, stream.cuda_stream)
     ws = _workspace.get(key)
     if ws is None or ws[0].numel() < n_f32 or ws[1].numel() < n_cnt:
+        if key != device:  # the warm-up of a graph may run on this stream
+            with torch.cuda.stream(torch.cuda.default_stream(device)):
+                _get_workspace(device, n_f32, n_cnt)
         old_f = ws[0].numel() if ws is not None else 0
         old_c = ws[1].numel() if ws is not None else 0
         ws = (torch.empty(max(n_f32, old_f), device=device, dtype=torch.float32),

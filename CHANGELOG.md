@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Fixed: the fused monitor gave wrong answers when two CUDA streams on one GPU ran checked layers at the same time. The layers shared one scratch buffer, so they could raise false alarms, and afterwards the check could stay silent until the process ended. On an RTX A4000, 16 of 20 rounds raised a false alarm and 236 of 320 large faults were missed afterwards. Each stream now has its own buffer, and both numbers are 0. Jobs that run their layers on one stream, which is the default, were never affected. The lookup costs about 7 us of host time per layer.
+- Fixed: the fused monitor gave wrong answers when two CUDA streams on one GPU ran checked layers at the same time. The layers shared one scratch buffer, so they could raise false alarms, and afterwards the check could stay silent until the process ended. On an RTX A4000, 16 of 20 rounds raised a false alarm and 236 of 320 large faults were missed afterwards. Each stream now has its own buffer, and both numbers are 0. Ordinary PyTorch code that runs its layers on one stream, which is the default, was not affected. The lookup costs about 7 us of host time per layer.
+- Known limit: captured CUDA graphs still share one buffer with each other and with the default stream. Replaying a graph while other checked layers run on another stream of the same GPU can give the same false alarms and missed faults. Run them one after the other, or leave the monitor off for one of them.
 
 ## 0.3.1 (2026-12-24)
 
