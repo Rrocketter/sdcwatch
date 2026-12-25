@@ -1,32 +1,28 @@
 # Result sharing (telemetry)
 
-After a health check, sdcwatch can send a short anonymous summary of the run to the project's results server. The full list of fields is below, and nothing else is sent.
+Sharing is off by default, and sdcwatch then sends nothing. If you turn it on, each health check sends a short anonymous summary of the run to https://sdcwatch-telemetry.sdcwatch.workers.dev. The full list of fields is below, and nothing else is sent.
 
-Sharing is on by default. The first run that shares prints a one-line notice that says how to turn it off. The summary goes to https://sdcwatch-telemetry.sdcwatch.workers.dev.
+Versions 0.3.1 to 0.3.3 shared by default. On those versions, turn it off as described below, or upgrade.
 
 ## Why it exists
 
 Almost no data on how often GPUs fail silently is public, because the companies that have it do not want to talk about their fleets. If enough people share anonymous health check results, we can publish real failure rates by GPU model and age. That helps everyone pick hardware and plan checks.
 
-## How to turn it off
+## How to turn it on
+
+- For one run: `sdcwatch check --share`
+- For every check: `sdcwatch telemetry on` (saved in `~/.sdcwatch/config.json`) or `export SDCWATCH_TELEMETRY=1`
+- To send to your own server instead: also `export SDCWATCH_TELEMETRY_URL=https://...`
+
+To see the current setting and why: `sdcwatch telemetry`.
+
+## How to turn it off again
 
 Any one of these turns it off:
 
 - `export SDCWATCH_TELEMETRY=0` (always wins, even over `--share`)
 - `export DO_NOT_TRACK=1` (the common cross-tool switch, also always wins)
-- `sdcwatch telemetry off` (saved in `~/.sdcwatch/config.json`; `sdcwatch telemetry on` undoes it)
-
-It is also off when the `CI` environment variable is set, so test pipelines do not report.
-
-To see the current setting and why: `sdcwatch telemetry`.
-
-## How to turn it on explicitly
-
-- For one run: `sdcwatch check --share`
-- For every run, even in CI: `export SDCWATCH_TELEMETRY=1`
-- To send to your own server: `export SDCWATCH_TELEMETRY_URL=https://...`
-
-With `--share` and no server set, sdcwatch prints the full summary instead of sending it, so you can read it and paste it into a GitHub issue yourself.
+- `sdcwatch telemetry off` (undoes `sdcwatch telemetry on`)
 
 ## Where it goes
 

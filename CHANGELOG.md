@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.4 (2026-12-26)
+
+Result sharing is now off unless you turn it on.
+
+- Changed: versions 0.3.1 to 0.3.3 sent an anonymous summary of each `sdcwatch check` to the project's server by default. Now a check sends nothing unless you ask for it with `--share`, `sdcwatch telemetry on` or `SDCWATCH_TELEMETRY=1`. If you never chose, upgrading turns sharing off. If you turned it on yourself, it stays on. `SDCWATCH_TELEMETRY=0` and `DO_NOT_TRACK=1` still win over everything else.
+- README: it said `--share` prints the summary. It sends it.
+
 ## 0.3.3 (2026-12-25)
 
 Four fixes for jobs that use captured CUDA graphs with the fused monitor. Other jobs get the same results as before.

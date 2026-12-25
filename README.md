@@ -143,7 +143,7 @@ On any machine with internet access, get the code:
 
 ```bash
 git clone https://github.com/Rrocketter/sdcwatch
-# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.3.tar.gz
+# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.4.tar.gz
 ```
 
 Copy that folder to the GPU machine (scp, rsync, a shared filesystem). Then, from inside it:
@@ -291,7 +291,7 @@ Real numbers on how often GPUs fail silently are almost never published. You can
 sdcwatch check --share
 ```
 
-This prints a short anonymous summary (GPU model, pass or fail, software versions, nothing that identifies you or your machine). Paste it into a [Share your results](https://github.com/Rrocketter/sdcwatch/issues/new?template=share-results.md) issue. Exactly what is included is listed in [docs/TELEMETRY.md](docs/TELEMETRY.md).
+This sends a short anonymous summary (GPU model, pass or fail, software versions, nothing that identifies you or your machine) to the project's results server. Without `--share`, sdcwatch sends nothing unless you turned sharing on with `sdcwatch telemetry on` or `SDCWATCH_TELEMETRY=1`. Exactly what is included is listed in [docs/TELEMETRY.md](docs/TELEMETRY.md).
 
 ## Learn more
 

@@ -1,26 +1,23 @@
 """Anonymous result sharing. See docs/TELEMETRY.md.
 
-After a health check, sdcwatch can send a small anonymous summary of the run
-(GPU model names, pass/fail counts, software versions) to the project's
-results server. It never sends hostnames, user names, file paths, serial
+If you turn it on, sdcwatch sends a small anonymous summary of each
+health check (GPU model names, pass/fail counts, software versions) to the
+project's results server. It never sends hostnames, user names, file paths, serial
 numbers, or model data. (A server that receives it sees your IP address, as
 with any web request. The project's server does not store it.)
 
-Sharing is on by default once a server is set (DEFAULT_URL below, or
-SDCWATCH_TELEMETRY_URL). Any one of these turns it off:
+Sharing is off by default. Any one of these turns it on:
 
-    export SDCWATCH_TELEMETRY=0
-    export DO_NOT_TRACK=1
-    sdcwatch telemetry off          (saved in ~/.sdcwatch/config.json)
+    sdcwatch check --share          (this run only)
+    export SDCWATCH_TELEMETRY=1
+    sdcwatch telemetry on           (saved in ~/.sdcwatch/config.json)
 
-It is also off in CI (when the CI environment variable is set), unless
-SDCWATCH_TELEMETRY=1 or --share asks for it.
+SDCWATCH_TELEMETRY=0 or DO_NOT_TRACK=1 keeps it off whatever else is set.
 """
 from __future__ import annotations
 
 import json
 import os
-import sys
 import urllib.request
 import uuid
 from pathlib import Path
@@ -30,8 +27,8 @@ from .healthcheck import Report
 
 SCHEMA = 2  # 2: patterns, limits
 
-# The project's results server. None means no server yet: then a default run
-# sends nothing, and an explicit --share prints the summary instead.
+# The project's results server, used only when sharing is on. With None, the
+# summary is printed instead.
 DEFAULT_URL: Optional[str] = "https://sdcwatch-telemetry.sdcwatch.workers.dev/v1/report"
 
 _OFF = ("0", "false", "off", "no")
@@ -76,8 +73,7 @@ def decide(flag: bool = False) -> tuple[bool, str]:
     1. SDCWATCH_TELEMETRY=0 or DO_NOT_TRACK=1: off. These always win.
     2. --share or SDCWATCH_TELEMETRY=1: on.
     3. `sdcwatch telemetry off` / `on` saved in ~/.sdcwatch/config.json.
-    4. CI environment variable set: off.
-    5. Otherwise on (the default).
+    4. Otherwise off (the default).
     """
     env = os.environ.get("SDCWATCH_TELEMETRY", "").strip().lower()
     dnt = os.environ.get("DO_NOT_TRACK", "").strip().lower()
@@ -94,9 +90,7 @@ def decide(flag: bool = False) -> tuple[bool, str]:
         return False, "turned off with `sdcwatch telemetry off`"
     if saved is True:
         return True, "turned on with `sdcwatch telemetry on`"
-    if os.environ.get("CI", "").strip().lower() not in ("", *_OFF):
-        return False, "running in CI"
-    return True, "default"
+    return False, "default"
 
 
 def enabled(flag: bool = False) -> bool:
@@ -154,20 +148,6 @@ def build_payload(rep: Report) -> dict:
     }
 
 
-NOTICE = ("sdcwatch shares an anonymous summary of each check (GPU model, pass/fail, versions) "
-          "to help measure how often GPUs fail silently. Nothing that identifies you or your machine is sent. "
-          "Turn it off with SDCWATCH_TELEMETRY=0 or `sdcwatch telemetry off`. "
-          "Details: https://github.com/Rrocketter/sdcwatch/blob/main/docs/TELEMETRY.md")
-
-
-def _notice_once() -> None:
-    """Print the notice to stderr the first time a default run shares."""
-    if read_config().get("notice_shown"):
-        return
-    print(NOTICE, file=sys.stderr)
-    write_config(notice_shown=True)
-
-
 def post(payload: dict, url: str, timeout: float = 3.0) -> int:
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json",
@@ -180,25 +160,18 @@ def maybe_share(rep: Report, flag: bool = False, url: Optional[str] = None,
                 timeout: float = 3.0) -> Optional[str]:
     """Share this run if sharing is on. Returns a line to print, or None. Never raises.
 
-    A default run with no server set does nothing at all. An explicit --share
-    with no server prints the summary so it can be pasted into a GitHub issue.
+    With no server set, the summary is printed so it can be pasted into a GitHub issue.
     """
     try:
-        on, why = decide(flag)
-        if not on:
+        if not enabled(flag):
             return None
-        explicit = why != "default"
         url = url or server_url()
         if not url:
-            if not explicit:
-                return None
             return ("Result sharing is on, but no server is set (SDCWATCH_TELEMETRY_URL).\n"
                     "This is the full anonymous summary. To share it, paste it into a\n"
                     "'Share your results' issue on GitHub:\n\n" + json.dumps(build_payload(rep), indent=2))
-        if not explicit:
-            _notice_once()
         status = post(build_payload(rep), url, timeout)
-        return f"Shared anonymous results (HTTP {status})." if explicit else None
+        return f"Shared anonymous results (HTTP {status})."
     except Exception as e:  # sharing must never break a check
         return f"Could not share results ({type(e).__name__}). The check result above is not affected." \
             if flag else None
@@ -214,9 +187,12 @@ def status_text() -> str:
     url = server_url()
     lines = [f"Result sharing: {'ON' if on else 'OFF'} ({why})."]
     if on and not url:
-        lines.append("No results server is set yet, so a normal run sends nothing.")
-    elif url:
+        lines.append("No results server is set, so the summary is printed and not sent.")
+    elif on:
         lines.append(f"Server: {url}")
-    lines.append("Turn off: SDCWATCH_TELEMETRY=0, DO_NOT_TRACK=1, or `sdcwatch telemetry off`.")
+    if on:
+        lines.append("Turn off: SDCWATCH_TELEMETRY=0, DO_NOT_TRACK=1, or `sdcwatch telemetry off`.")
+    else:
+        lines.append("Turn on: `sdcwatch check --share` for one run, or `sdcwatch telemetry on` for every check.")
     lines.append("What is sent, field by field: docs/TELEMETRY.md (build_payload() in sdcwatch/telemetry.py).")
     return "\n".join(lines)

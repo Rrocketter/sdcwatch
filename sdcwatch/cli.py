@@ -91,7 +91,7 @@ def main(argv=None) -> int:
     if args.cmd == "telemetry":
         from . import telemetry
         if args.action in ("on", "off"):
-            if not telemetry.write_config(telemetry=args.action == "on", notice_shown=True):
+            if not telemetry.write_config(telemetry=args.action == "on"):
                 print(f"sdcwatch: could not write {telemetry.config_dir() / 'config.json'}", file=sys.stderr)
                 return 2
         print(telemetry.status_text())
