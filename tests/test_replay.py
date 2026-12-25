@@ -2,6 +2,7 @@
 import json
 import os
 import stat
+import threading
 
 import pytest
 import torch
@@ -594,6 +595,14 @@ def test_the_vote_names_the_gpu_that_differs_by_one_bit(tmp_path, monkeypatch):
         net(batch())
         cap.step()
     monkeypatch.setattr(rp, "_devices", lambda *a: [DeviceInfo(i, "CPU", torch.device("cpu")) for i in range(3)])
+    # These three "GPUs" are one CPU. Triton's interpreter is not thread-safe, and a race on
+    # the kernel's tile counter would switch off the checksum for every later test.
+    lock, kernel = threading.Lock(), rp.PATHS["kernel"]
+
+    def one_at_a_time(c, t):
+        with lock:
+            return kernel(c, t)
+    monkeypatch.setitem(rp.PATHS, "kernel", one_at_a_time)
     real = rp.PATHS["torch"]
 
     def odd(c, t):
