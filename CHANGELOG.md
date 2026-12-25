@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: replaying a captured CUDA graph could overwrite unrelated tensors on the GPU. If a larger checked layer ran after the capture, the monitor freed the scratch buffer the graph still pointed to, and PyTorch gave that memory to someone else. On an RTX A4000, one replay changed 49,168 values in other tensors. This affects 0.3.2 and earlier, and only jobs that use CUDA graphs with the fused monitor.
+- Fixed: a graph replay can now run at the same time as other checked layers, which was the known limit in 0.3.2. Layers in a graph take their scratch buffer from the graph's own memory instead of sharing one.
+
 ## 0.3.2 (2026-12-25)
 
 The monitor now gives right answers when several CUDA streams on one GPU run checked layers at once.
