@@ -9,6 +9,8 @@ Save the matmul inputs of a real job and rerun them on every GPU.
 - New exit code 3 for `replay`: something was wrong or unclear, but no GPU was proven faulty. This covers a wrong output that did not reproduce. It is not a pass.
 - Needs the optional `safetensors` package: `pip install "sdcwatch[replay]"`. `check`, `selftest` and `burnin` do not need it and have not changed.
 - On three healthy RTX A4000s, 1,840 captures from small training and inference jobs in bf16, fp16 and fp32 all passed, including inputs that cancel almost completely. Faults injected once during a job ended as "wrong at capture", and a GPU made faulty during replay was named every time. No real faulty GPU has been replayed yet. `scripts/run_v040_gpu_check.sh` repeats all of this.
+- Fixed: replaying a captured CUDA graph could overwrite unrelated tensors on the GPU. If a larger checked layer ran after the capture, the monitor freed the scratch buffer the graph still pointed to, and PyTorch gave that memory to someone else. On an RTX A4000, one replay changed 49,168 values in other tensors. This affects 0.3.2 and earlier, and only jobs that use CUDA graphs with the fused monitor.
+- Fixed: a graph replay can now run at the same time as other checked layers, which was the known limit in 0.3.2. Layers in a graph take their scratch buffer from the graph's own memory instead of sharing one.
 
 ## 0.3.2 (2026-12-25)
 

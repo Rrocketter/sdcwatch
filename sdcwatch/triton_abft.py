@@ -355,21 +355,20 @@ def _get_workspace(device, n_f32: int, n_cnt: int):
     a shared buffer they compared each other's sums and left the counters above
     zero, which turned the check off without a word. It only grows.
 
-    A CUDA graph capture uses the default stream's buffer. Memory allocated during
-    a capture belongs to the graph, so a warm-up pass on any stream makes that
-    buffer large enough first. Graphs therefore still share it: replaying one
-    while other checked layers run on another stream is not safe.
+    A layer in a CUDA graph capture gets a buffer of its own, from the graph's
+    memory like its output. The graph keeps the address, so a shared buffer could
+    not be replaced later, and a replay could overlap with layers that use it.
     """
     key = device
     if device.type == "cuda":
         stream = torch.cuda.current_stream(device)
-        if stream.cuda_stream and not torch.cuda.is_current_stream_capturing():
+        if stream.cuda_stream:
+            if torch.cuda.is_current_stream_capturing():
+                return (torch.empty(n_f32, device=device, dtype=torch.float32),
+                        torch.zeros(n_cnt, device=device, dtype=torch.int32))  # zeroed by every replay
             key = (device, stream.cuda_stream)
     ws = _workspace.get(key)
     if ws is None or ws[0].numel() < n_f32 or ws[1].numel() < n_cnt:
-        if key != device:  # the warm-up of a graph may run on this stream
-            with torch.cuda.stream(torch.cuda.default_stream(device)):
-                _get_workspace(device, n_f32, n_cnt)
         old_f = ws[0].numel() if ws is not None else 0
         old_c = ws[1].numel() if ws is not None else 0
         ws = (torch.empty(max(n_f32, old_f), device=device, dtype=torch.float32),

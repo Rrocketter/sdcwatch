@@ -378,8 +378,8 @@ def test_two_streams_on_one_gpu_do_not_share_the_tile_counters():
 
 @pytest.mark.skipif(DEV.type != "cuda", reason="needs CUDA graphs")
 @pytest.mark.parametrize("side_stream", [False, True])
-def test_a_captured_graph_reuses_the_warm_up_workspace(side_stream, monkeypatch):
-    """Memory allocated while a graph is captured would belong to the graph.
+def test_a_captured_graph_leaves_the_shared_workspace_alone(side_stream, monkeypatch):
+    """Memory allocated while a graph is captured belongs to the graph, not to later eager calls.
 
     make_graphed_callables warms up on a stream of its own.
     """
@@ -401,3 +401,67 @@ def test_a_captured_graph_reuses_the_warm_up_workspace(side_stream, monkeypatch)
         res.zero_()
         graph.replay()
         assert res.item() == want
+
+
+@pytest.mark.skipif(DEV.type != "cuda", reason="needs CUDA graphs")
+def test_a_graph_replay_after_a_larger_layer_writes_only_its_own_memory(monkeypatch):
+    """The graph keeps its buffer's address: if that is freed, a replay writes over whatever is there next."""
+    monkeypatch.setattr(ta, "_workspace", {})
+    x, w, _ = _rand(1024, 1024, 2048, torch.bfloat16)
+    c, cabs = ta.column_sums(w)
+    res = torch.zeros(1, device=DEV)
+    ta.abft_linear(x, w, None, c, cabs, res=res)
+    want, old = res.item(), [(t.data_ptr(), t.numel()) for t in next(iter(ta._workspace.values()))]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ta.abft_linear(x, w, None, c, cabs, res=res)
+    x2, w2, _ = _rand(4096, 1024, 4096, torch.bfloat16)
+    ta.abft_linear(x2, w2, None, *ta.column_sums(w2), res=torch.zeros(1, device=DEV))
+    assert ta._workspace[x.device][0].data_ptr() != old[0][0]  # it did grow
+    user = [torch.full((n,), 7, device=DEV, dtype=torch.int32) for _, n in old for _ in range(4)]
+    torch.cuda.synchronize()
+    res.zero_()
+    graph.replay()
+    assert res.item() == want
+    assert all((u == 7).all() for u in user)
+
+
+@pytest.mark.skipif(DEV.type != "cuda", reason="needs CUDA graphs")
+def test_a_graph_replay_can_overlap_with_other_checked_layers():
+    """One graph replays on its own stream while the default stream runs another layer."""
+    layers = []
+    for K, N in ((1024, 2048), (2048, 1024)):
+        x, w, _ = _rand(1024, K, N, torch.bfloat16)
+        c, cabs = ta.column_sums(w)
+        res = torch.zeros(1, device=DEV)
+        ta.abft_linear(x, w, None, c, cabs, res=res)
+        layers.append((x, w, c, cabs, 8 * res.item()))
+
+    def run(layer, res, **kw):
+        x, w, c, cabs, _ = layer
+        for _ in range(20):
+            ta.abft_linear(x, w, None, c, cabs, res=res, **kw)
+
+    res_graph, res_bad = torch.zeros(1, device=DEV), torch.zeros(1, device=DEV)
+    graph, bad = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(layers[0], res_graph)
+    run(layers[0], res_bad, fault=ta.AccFault(5, 4, 29))  # compile the kernel with a fault first
+    with torch.cuda.graph(bad):
+        run(layers[0], res_bad, fault=ta.AccFault(5, 4, 29))
+    stream = torch.cuda.Stream()
+    for _ in range(10):
+        res_graph.zero_()
+        res = torch.zeros(1, device=DEV)
+        torch.cuda.synchronize()
+        for _ in range(10):
+            with torch.cuda.stream(stream):
+                graph.replay()
+            run(layers[1], res)
+        torch.cuda.synchronize()
+        assert 0 < res_graph.item() <= layers[0][4]
+        assert 0 < res.item() <= layers[1][4]
+    assert not any(cnt.any() for _, cnt in ta._workspace.values())
+    res_bad.zero_()
+    bad.replay()
+    assert res_bad.item() > layers[0][4]  # the check in a graph still works
