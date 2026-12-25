@@ -10,6 +10,13 @@ Save the matmul inputs of a real job and rerun them on every GPU.
 - Needs the optional `safetensors` package: `pip install "sdcwatch[replay]"`. `check`, `selftest` and `burnin` do not need it and have not changed.
 - On three healthy RTX A4000s, 1,840 captures from small training and inference jobs in bf16, fp16 and fp32 all passed, including inputs that cancel almost completely. Faults injected once during a job ended as "wrong at capture", and a GPU made faulty during replay was named every time. No real faulty GPU has been replayed yet. `scripts/run_v040_gpu_check.sh` repeats all of this.
 
+## 0.3.2 (2026-12-25)
+
+The monitor now gives right answers when several CUDA streams on one GPU run checked layers at once.
+
+- Fixed: the fused monitor gave wrong answers when two CUDA streams on one GPU ran checked layers at the same time. The layers shared one scratch buffer, so they could raise false alarms, and afterwards the check could stay silent until the process ended. On an RTX A4000, 16 of 20 rounds raised a false alarm and 236 of 320 large faults were missed afterwards. Each stream now has its own buffer, and both numbers are 0. Ordinary PyTorch code that runs its layers on one stream, which is the default, was not affected. The lookup costs about 7 us of host time per layer.
+- Known limit: captured CUDA graphs still share one buffer with each other and with the default stream. Replaying a graph while other checked layers run on another stream of the same GPU can give the same false alarms and missed faults. Run them one after the other, or leave the monitor off for one of them.
+
 ## 0.3.1 (2026-12-24)
 
 A machine whose GPUs PyTorch cannot see no longer passes, and a GPU that is wrong from the start no longer sets its own limit.

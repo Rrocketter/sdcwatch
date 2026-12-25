@@ -4,6 +4,7 @@ Run on CPU with:  TRITON_INTERPRET=1 python -m pytest -q tests/test_triton.py
 Run on a GPU with: python -m pytest -q tests/test_triton.py
 """
 import random
+import threading
 
 import pytest
 import torch
@@ -332,3 +333,71 @@ def test_inkernel_monitor_adds_no_hooks_and_reuses_its_kernel_arguments():
     assert mon.state["0"]["kw"][1] is not kw and not mon.state["0"]["kw"][1]["check"]
     store = ABFTMonitor(torch.nn.Linear(8, 8).to(DEV), EventLog(), fused=True, check_store=True)
     assert len(store.handles) == 1
+
+
+@pytest.mark.skipif(DEV.type != "cuda", reason="needs CUDA streams")
+def test_two_streams_on_one_gpu_do_not_share_the_tile_counters():
+    """Two layers at once on two streams: no false alarm, and the check still works afterwards."""
+    layers = []
+    for K, N in ((1024, 2048), (2048, 1024)):
+        x, w, _ = _rand(1024, K, N, torch.bfloat16)
+        c, cabs = ta.column_sums(w)
+        res = torch.zeros(1, device=DEV)
+        ta.abft_linear(x, w, None, c, cabs, res=res)  # tunes the kernel
+        layers.append((x, w, c, cabs, 8 * res.item()))
+
+    def run(stream, layer, res):
+        x, w, c, cabs, _ = layer
+        with torch.cuda.stream(stream):
+            for _ in range(200):
+                ta.abft_linear(x, w, None, c, cabs, res=res)
+
+    streams = [torch.cuda.Stream() for _ in layers]
+    for _ in range(10):
+        results = [torch.zeros(1, device=DEV) for _ in layers]
+        torch.cuda.synchronize()
+        threads = [threading.Thread(target=run, args=a) for a in zip(streams, layers, results)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        torch.cuda.synchronize()
+        for res, layer in zip(results, layers):
+            assert 0 < res.item() <= layer[4]
+    assert not any(cnt.any() for _, cnt in ta._workspace.values())
+    x, w, c, cabs, limit = layers[0]
+    for row in range(0, 1024, 64):
+        for stream in (*streams, torch.cuda.default_stream()):
+            res = torch.zeros(1, device=DEV)
+            torch.cuda.synchronize()
+            with torch.cuda.stream(stream):
+                ta.abft_linear(x, w, None, c, cabs, res=res, fault=ta.AccFault(row, 4, 29))
+            torch.cuda.synchronize()
+            assert res.item() > limit
+
+
+@pytest.mark.skipif(DEV.type != "cuda", reason="needs CUDA graphs")
+@pytest.mark.parametrize("side_stream", [False, True])
+def test_a_captured_graph_reuses_the_warm_up_workspace(side_stream, monkeypatch):
+    """Memory allocated while a graph is captured would belong to the graph.
+
+    make_graphed_callables warms up on a stream of its own.
+    """
+    monkeypatch.setattr(ta, "_workspace", {})
+    x, w, _ = _rand(256, 128, 64, torch.bfloat16)
+    c, cabs = ta.column_sums(w)
+    res = torch.zeros(1, device=DEV)
+    torch.cuda.synchronize()
+    with torch.cuda.stream(torch.cuda.Stream() if side_stream else torch.cuda.default_stream()):
+        ta.abft_linear(x, w, None, c, cabs, res=res)
+    torch.cuda.synchronize()
+    want, before = res.item(), {k: v[0].data_ptr() for k, v in ta._workspace.items()}
+    res.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ta.abft_linear(x, w, None, c, cabs, res=res)
+    assert {k: v[0].data_ptr() for k, v in ta._workspace.items()} == before
+    for _ in range(3):
+        res.zero_()
+        graph.replay()
+        assert res.item() == want
