@@ -11,6 +11,7 @@ Capture and replay: what ran on real GPUs, what it showed, and what is still ope
 - One GPU made faulty during replay, by a large error, a lowest-bit error, or a lowest-bit error in one run out of 50: 6 of 6 ended with exit code 1 and named that GPU and no other.
 - Healthy GPUs: 1,840 captures from 16 small jobs, all PASS. None was accused and none was inconclusive. The jobs covered the three dtypes, TF32, autocast, a second CUDA stream busy during the job, shapes the kernel had not tuned yet, and inputs that cancel (sum |x||w| up to 156x that of Gaussian inputs).
 - Each GPU alone gave the same bits as all three together: 1,536 outputs compared, no difference. Replaying without the GPU that made the capture ended as INCONCLUSIVE, as it should.
+- An hour under load, run separately: `sdcwatch replay --seconds 3600` on 32 medium bf16 captures (half through plain PyTorch, half through the kernel), GPUs 1 and 3 at about 80 C. All 32 passed: 19,146,368 runs, and not one output changed. The least tested capture ran 85,377 times on a device.
 
 These captures come from a few small models with random tokens on one GPU model, so they are not independent samples of what customers run. They do answer the question the design left open: cuBLAS gave the job and the replay the same bits every time.
 
