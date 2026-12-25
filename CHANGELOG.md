@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: the fused monitor gave wrong answers when two CUDA streams on one GPU ran checked layers at the same time. The layers shared one scratch buffer, so they could raise false alarms, and afterwards the check could stay silent until the process ended. On an RTX A4000, 16 of 20 rounds raised a false alarm and 236 of 320 large faults were missed afterwards. Each stream now has its own buffer, and both numbers are 0. Jobs that run their layers on one stream, which is the default, were never affected. The lookup costs about 7 us of host time per layer.
+
 ## 0.3.1 (2026-12-24)
 
 A machine whose GPUs PyTorch cannot see no longer passes, and a GPU that is wrong from the start no longer sets its own limit.
