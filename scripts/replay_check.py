@@ -15,7 +15,8 @@
 Some jobs multiply inputs that cancel, where a healthy GPU is furthest from the
 exact answer. Every fourth step of a job uses a smaller batch, so the kernel also meets shapes
 that it has not tuned yet. Exits with 1 if a control fails, a healthy GPU is
-accused, or bits differ in step 3. INCONCLUSIVE results are counted, not failed.
+accused, any capture is not a PASS, a job saves fewer captures than it should, or
+bits differ in step 3.
 """
 from __future__ import annotations
 
@@ -236,17 +237,20 @@ def clean(tmp, gpus, per_capture) -> int:
     print("\n## Healthy GPUs")
     accused, totals, solo = 0, collections.Counter(), []
     reasons = collections.Counter()
+    steps = {c[0]: c[3] for c in CLEAN}
     print(f"{'job':<28} {'captures':>8} {'PASS':>5} {'INCONCL.':>8} {'accused':>8}  excess median/worst")
     for i in range(0, len(CLEAN), len(gpus)):
         jobs = []
-        for (name, options, size, steps), gpu in zip(CLEAN[i:], gpus):
+        for (name, options, size, n_steps), gpu in zip(CLEAN[i:], gpus):
             out = os.path.join(tmp, name.replace(" ", "-"))
-            jobs.append((name, out, start_job(out, [*options, "--seed", str(i)], size, steps, gpu)))
+            jobs.append((name, out, start_job(out, [*options, "--seed", str(i)], size, n_steps, gpu)))
         done = [(name, out, p.wait()) for name, out, p in jobs]
         for name, out, code in done:
             if code:
                 raise SystemExit(f"the job {name!r} failed")
             n = len([d for d in os.listdir(out) if d[0].isdigit()])
+            if n != 4 * steps[name]:
+                raise SystemExit(f"the job {name!r} saved {n} captures, not {4 * steps[name]}")
             code, rep = replay(out, per_capture * n)
             by = collections.Counter(c["status"] for c in rep["captures"])
             other = n - by[rp.PASS] - by[rp.INCONCLUSIVE]
@@ -264,9 +268,8 @@ def clean(tmp, gpus, per_capture) -> int:
             if name in ("torch bf16", "kernel bf16"):
                 solo.append((name, out, rep))
     print("total:", dict(totals))
-    if totals["captures"]:
-        print(f"accused {accused} of {totals['captures']}; with 0, the rate is below {3 / totals['captures']:.2g} "
-              "(95% confidence)")
+    print(f"accused {accused}, inconclusive {totals['inconclusive']}, of {totals['captures']} captures "
+          f"from {len(CLEAN)} jobs on {torch.cuda.device_count()} GPUs")
     for r, k in reasons.most_common(20):
         print(f"  {k}x {r}")
 
@@ -277,11 +280,12 @@ def clean(tmp, gpus, per_capture) -> int:
         for g in range(torch.cuda.device_count()):
             code, rep = replay(out, 5, str(g))
             got = {(c["name"], r["path"], r["index"]): r["digest"] for c in rep["captures"] for r in c["runs"]}
-            bad = sum(want[k] != v for k, v in got.items())
+            bad = sum(not v or want[k] != v for k, v in got.items())  # no digest: it did not run
+            bad += len(together["captures"]) * len({k[1] for k in want}) - len(got)
             differ += bad
             print(f"{name:<12} GPU {g} alone: {len(got)} outputs, {bad} with other bits, exit {code}, "
                   f"{dict(collections.Counter(c['status'] for c in rep['captures']))}")
-    return accused + differ
+    return accused + totals["inconclusive"] + differ
 
 
 def main() -> int:
@@ -305,13 +309,15 @@ def main() -> int:
         gpus = [str(i) for i in range(torch.cuda.device_count())]
     ids = [gpu_identity(torch.device("cuda", i)) for i in range(torch.cuda.device_count())]
     print("GPUs:", ids)
-    if any(g["uuid"] is None for g in ids):
-        print("This PyTorch reports no GPU UUID, so every replay ends as INCONCLUSIVE.")
+    if not ids or any(g["uuid"] is None for g in ids):
+        raise SystemExit("needs GPUs and a PyTorch that reports their UUIDs: without them every replay is INCONCLUSIVE")
+    CLEAN[:] = [c for c in CLEAN if args.only in c[0]]
+    if not CLEAN:
+        raise SystemExit(f"no job is called {args.only!r}")
     with tempfile.TemporaryDirectory(dir=args.dir) as tmp:
-        CLEAN[:] = [c for c in CLEAN if args.only in c[0]]
         bad = 0 if args.only else one_time_faults(tmp, gpus) + faulty_gpu(tmp)
         bad += clean(tmp, gpus, args.per_capture)
-    print("\nresult:", "OK" if not bad else f"{bad} problems")
+    print("\nresult:", ("OK" + (" (controls not run)" if args.only else "")) if not bad else f"{bad} problems")
     return 1 if bad else 0
 
 

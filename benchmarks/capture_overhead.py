@@ -94,7 +94,7 @@ def main():
                 if rnd and row == ROWS[3]:
                     cap.every = 1
                     saving.append(timed(mon, cap))
-                    if cap.skipped:
+                    if len(cap._existing()) != len(LAYERS):
                         raise SystemExit(f"a capture was not saved, so its time means nothing: {cap.skipped}")
                 if cap is not None:
                     cap.close()

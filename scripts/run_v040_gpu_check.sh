@@ -37,7 +37,7 @@ step() {  # step "title" command...
   log "=== $N. $title"
   "$@" > "$logf" 2>&1
   rc=$?
-  tail -n 80 "$logf" >> "$OUT"
+  tail -n 120 "$logf" >> "$OUT"
   log "--- exit code $rc, $((SECONDS - t0)) s"
   [[ $rc -ne 0 ]] && FAILED+=("$N. $title (exit $rc)")
   return 0
@@ -47,7 +47,7 @@ log "sdcwatch capture and replay GPU check, $(date -u '+%Y-%m-%d %H:%M UTC')"
 log "commit ${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null)}, CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
 
 step "Environment" bash -c "
-  nvidia-smi --query-gpu=index,name,driver_version,memory.total,temperature.gpu --format=csv
+  nvidia-smi --query-gpu=index,name,driver_version,memory.total,temperature.gpu --format=csv &&
   $PY -c 'import sdcwatch, torch, triton, safetensors as s; print(sdcwatch.__version__, sdcwatch.__file__, \"torch\", torch.__version__, \"cuda\", torch.version.cuda, \"triton\", triton.__version__, \"safetensors\", s.__version__, \"gpus\", torch.cuda.device_count())'
 "
 step "Self-test" "$PY" -m sdcwatch selftest --quick
