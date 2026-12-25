@@ -672,3 +672,51 @@ def test_used_config_finds_what_the_tuner_chose_and_never_tunes(monkeypatch):
     ta.abft_linear(x, w, None, w.sum(0), w.sum(0), tf32=True)
     assert ta.used_config(**look) == ta.FP32_GPU_CONFIGS[1]
     assert ta.used_config(**{**look, "tf32": False}) is None and ta.used_config(**{**look, "M": 7}) is None
+
+
+# --- a job that has diverged ---
+
+def test_nan_weights_are_not_blamed_on_memory(tmp_path):
+    """After refresh() the monitor's checksum is NaN too: the job diverged, the memory is fine."""
+    net = model()
+    mon = calibrated(net)
+    with torch.no_grad():
+        net[0].weight.fill_(float("nan"))
+    mon.refresh(net)
+    with Capture(net, ["0"], tmp_path, monitor=mon) as cap:
+        net(batch())
+        cap.step()
+    assert [m["weights_ok"] for m in metas(tmp_path)] == [True]
+    rep = replay(tmp_path)
+    assert [c.status for c in rep.captures] == [rp.INCONCLUSIVE] and rep.exit_code == 3
+    assert "NaN or inf" in " ".join(rep.captures[0].details)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_weight_that_turned_nan_or_inf_in_memory_is_still_reported(tmp_path, value):
+    net = model()
+    mon = calibrated(net)
+    with torch.no_grad():
+        net[0].weight[3, 5] = value  # no refresh(): the monitor's checksum is still finite
+    with Capture(net, ["0"], tmp_path, monitor=mon) as cap:
+        net(batch())
+        cap.step()
+    assert [m["weights_ok"] for m in metas(tmp_path)] == [False]
+    assert [c.status for c in replay(tmp_path).captures] == [rp.WEIGHTS_CHANGED]
+
+
+def test_a_checksum_that_overflowed_fp32_proves_nothing():
+    w = torch.full((8, 2), 1e38)
+    assert cap_mod._matches_checksum(w, w.double().sum(0).float(), False)  # inf in fp32, finite in float64
+
+
+def test_nan_inputs_test_nothing_so_they_do_not_pass(tmp_path):
+    net = model()
+    with Capture(net, ["0"], tmp_path, every=1) as cap:
+        x = batch()
+        x[2, 3] = float("nan")
+        net(x)
+        cap.step()
+    rep = replay(tmp_path)
+    assert [c.status for c in rep.captures] == [rp.INCONCLUSIVE]
+    assert "NaN or inf" in rep.captures[0].details[0]

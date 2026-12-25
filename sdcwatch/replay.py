@@ -388,6 +388,9 @@ def _replay_one(c: Loaded, devs: List[DeviceInfo], paths: List[str], seconds: fl
     notes = [f"{device_label(where, r.index)}, {r.path}: {d}" for r in runs for d in r.doubts]
     saved_wrong, doubt = _judge(c.y, ref, meta["path"] == "torch" and meta["split_sums"])
     notes += [f"saved output: {doubt}"] if doubt else []
+    if not all(bool(torch.isfinite(t).all()) for t in (c.x, c.w, c.b) if t is not None):
+        notes.append("the saved inputs or weights hold NaN or inf, which tests almost nothing. If the job diverged, "
+                     "look at the captures before this step")
     if not saved_wrong:
         same_path = {(r.device, r.digest) for r in runs if r.path == meta["path"] and r.digest}
         saved_wrong, note = compare_saved_bits(meta, _digest(c.y), same_path, software())

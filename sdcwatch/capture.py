@@ -416,9 +416,15 @@ def _matches_checksum(w: torch.Tensor, c: torch.Tensor, tf32: bool) -> bool:
     c is an fp32 sum over N rows made on the GPU, so it is off by a few units of
     fp32 rounding. The margin is well above that, and at 4096 rows still about a
     quarter of an average weight, so one flipped sign of such a weight shows.
+
+    A c that is NaN or inf says that the weights already were when it was stored
+    (the job diverged), or that the fp32 sum overflowed. Only weights that could not
+    have given it are wrong.
     """
     if tf32 and w.dtype == torch.float32 and not ta.is_rocm():
         w = ta.round_tf32_torch(w)
     wd = w.double()
-    tol = 8 * math.sqrt(w.shape[0]) * torch.finfo(torch.float32).eps * wd.abs().sum(0) + 1e-30
-    return bool(((c.double() - wd.sum(0)).abs() <= tol).all())
+    f32, absum = torch.finfo(torch.float32), wd.abs().sum(0)
+    tol = 8 * math.sqrt(w.shape[0]) * f32.eps * absum + 1e-30
+    close = torch.isfinite(absum) & ((c.double() - wd.sum(0)).abs() <= tol)
+    return bool(torch.where(torch.isfinite(c), close, ~(absum < 0.99 * f32.max)).all())
