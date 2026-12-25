@@ -8,7 +8,7 @@ Save the matmul inputs of a real job and rerun them on every GPU.
 - `sdcwatch replay DIR` reruns the captures on every GPU through plain PyTorch and the sdcwatch kernel, and checks them against a CPU float64 reference, against earlier runs, and against the other GPUs.
 - New exit code 3 for `replay`: something was wrong or unclear, but no GPU was proven faulty. This covers a wrong output that did not reproduce. It is not a pass.
 - Needs the optional `safetensors` package: `pip install "sdcwatch[replay]"`. `check`, `selftest` and `burnin` do not need it and have not changed.
-- Not yet run on an NVIDIA GPU.
+- On three healthy RTX A4000s, 1,840 captures from small training and inference jobs in bf16, fp16 and fp32 all passed, including inputs that cancel almost completely. Faults injected once during a job ended as "wrong at capture", and a GPU made faulty during replay was named every time. No real faulty GPU has been replayed yet. `scripts/run_v040_gpu_check.sh` repeats all of this.
 
 ## 0.3.1 (2026-12-24)
 

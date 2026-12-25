@@ -143,8 +143,8 @@ Synthetic patterns miss a unit that is only wrong for certain operands. `Capture
 
 **Split sums.** By default PyTorch lets cuBLAS split a bf16 or fp16 matmul and add the parts in that dtype. On inputs that cancel, a healthy GPU can then fall outside the fp32 rounding bound. Replay sets the job's own flags again, and an output that only a split sum could explain is inconclusive, neither a failure nor a pass.
 
-**A fault that does not come back is not a pass.** It gets its own result and exit code 3. So does a capture replayed without the GPU it came from, and a mismatch that could not be saved. Exit code 1 is kept for a GPU that was caught during replay.
+**A fault that does not come back is not a pass.** It gets its own result and exit code 3. So does a capture replayed without the GPU it came from, a mismatch that could not be saved, and inputs or weights that hold NaN or inf, because almost any output is right there. Exit code 1 is kept for a GPU that was caught during replay.
 
-**Capture must not hurt the job.** Files are written under a temporary name and renamed, so a killed job leaves nothing that replay would accept, and every file is checked against its SHA-256 when it is read. Errors inside capture are logged and counted, never raised.
+**Capture must not hurt the job.** Files are written under a temporary name and renamed, so a killed job leaves nothing that replay would accept, and every file is checked against its SHA-256 when it is read. A tenth of the disk stays free, but at most 100 GB: on a 28 TB array with 2.6 TB free, the plain 10% rule refused every capture. Errors inside capture are logged and counted, never raised.
 
 What it cannot see: inputs that were already wrong when they reached the layer, faults that need heat or a neighbouring job, copies between GPUs, and number formats the kernel does not support. NVFP4 would need the packed values and scales, and the serving library's own kernel to rerun them, because unpacking to bf16 tests different circuits.

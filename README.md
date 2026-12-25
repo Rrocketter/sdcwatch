@@ -108,7 +108,7 @@ In 3-GPU training, sdcwatch also named the right faulty GPU in 100 of 100 trials
 
 | GPUs | What was run | Result | Source |
 |---|---|---|---|
-| 3x RTX A4000 | Fault injection, overhead, health checks, burn-in | The numbers on this page | The chart above and [NOTES-v0.3.0.md](NOTES-v0.3.0.md) |
+| 3x RTX A4000 | Fault injection, overhead, health checks, burn-in, replay | The numbers on this page | The chart above, [NOTES-v0.3.0.md](NOTES-v0.3.0.md) and [NOTES-v0.4.0.md](NOTES-v0.4.0.md) |
 | 2x A100 80GB PCIe | 2 minute check (0.3.0) | Both passed, worst ratio 0.000855 | [Issue #1](https://github.com/Rrocketter/sdcwatch/issues/1) |
 | 8x B200 | 2 minute check (0.3.0) | All 8 passed, worst ratio 0.000778 | [Issue #2](https://github.com/Rrocketter/sdcwatch/issues/2) |
 | H100 | Injected faults, bf16 at size 2048, by Yiheng Gao | Lowering the limit from 64x to 8x the clean noise raised detection from 75% to 92%, with no false alarms on 512 clean input pairs | [CHANGELOG.md](CHANGELOG.md) |
@@ -266,7 +266,7 @@ Replay runs each capture over and over, through plain PyTorch and through the sd
 | `COULD NOT RUN` | No captures, a damaged file, or no GPU | 2 |
 | `WRONG AT CAPTURE, NOT REPRODUCED` | The saved output is wrong, but replay got it right every time | 3 |
 | `WEIGHTS CHANGED` | The saved weights do not match the monitor's checksum | 3 |
-| `INCONCLUSIVE` | For example, the GPU that made the capture was not part of the replay | 3 |
+| `INCONCLUSIVE` | For example, the GPU that made the capture was not part of the replay, or the saved inputs hold NaN | 3 |
 
 GPUs are recognized by UUID, which older PyTorch versions do not report. There, every replay of a GPU capture ends as `INCONCLUSIVE`.
 
@@ -274,7 +274,7 @@ Exit code 3 is not a pass. A fault that comes and goes looks exactly like this.
 
 Captures contain model weights and activations, which can hold user data. They stay on the machine, readable by their owner only, and replay results are never shared. By default a folder holds at most 20 captures and 5 GiB, and a tenth of the disk, or 100 GB if that is less, always stays free. Give each rank its own folder, such as `captures/rank0`; `sdcwatch replay captures` reads them all.
 
-With `monitor=`, the inputs and outputs of the named layers stay in GPU memory until `cap.step()`, and each step waits for the GPU once. That cost has not been measured on NVIDIA GPUs yet.
+With `monitor=`, the inputs and outputs of the named layers stay in GPU memory until `cap.step()`, and each step waits for the GPU once. On an RTX A4000 in bf16, a training step with the monitor and capture took 1.2x to 1.3x the time of plain PyTorch on a medium TinyGPT and up to 1.08x on a large one. The monitor alone took 1.07x to 1.22x and 1.06x. The spread comes from the host, which was busy with other work. Captures taken only every N steps cost nothing measurable in between. A step that saves four layers took 0.8 s longer on the medium model and 2.1 s on the large one. [NOTES-v0.4.0.md](NOTES-v0.4.0.md) has the details.
 
 ## Burn-in a new node
 
@@ -306,7 +306,7 @@ To record GPU temperature, clocks and power, install `nvidia-ml-py` (`pip instal
 
 - No real faulty GPU has been caught yet. So far, faults are simulated by flipping single bits. Real faulty chips can be pickier, failing only on certain inputs. Data from real fleets is the biggest missing piece.
 - Matrix multiplies are checked exactly. Attention is only sampled (see above), and the optimizer step is not checked.
-- Replay covers the forward pass of `nn.Linear` layers in bf16, fp16 and fp32. It does not cover attention, the backward pass, NVFP4 or other quantized inference, copies between GPUs, or the custom layer classes of servers such as vLLM. It has run on an Apple GPU and in Triton's interpreter, not yet on an NVIDIA GPU.
+- Replay covers the forward pass of `nn.Linear` layers in bf16, fp16 and fp32. It does not cover attention, the backward pass, NVFP4 or other quantized inference, copies between GPUs, or the custom layer classes of servers such as vLLM. It has run on three healthy RTX A4000s and on an Apple GPU, with simulated faults only.
 - The fast kernel targets NVIDIA GPUs. AMD GPUs are supported through ROCm since 0.3.0, but that support has not run on AMD hardware yet: [scripts/run_v030_amd_check.sh](scripts/run_v030_amd_check.sh) is the first test, and results are welcome. Other chips use the slower `torch` backend.
 
 ## Roadmap
