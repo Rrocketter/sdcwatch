@@ -468,7 +468,9 @@ def test_a_graph_replay_can_overlap_with_other_checked_layers():
 @pytest.mark.skipif(DEV.type != "cuda", reason="needs CUDA graphs")
 def test_flush_reads_the_results_of_a_replayed_graph():
     """A replay runs no Python, so the monitor cannot know that there is something to read."""
-    model = torch.nn.Sequential(torch.nn.Linear(256, 256), torch.nn.Linear(256, 256)).to(DEV, torch.bfloat16)
+    model = torch.nn.Sequential(torch.nn.Linear(256, 256)).to(DEV, torch.bfloat16)
+    weight = model[0].weight.detach()
+    good = weight.clone()
     x = torch.randn(256, 256, device=DEV, dtype=torch.bfloat16)
     log = EventLog()
     mon = ABFTMonitor(model, log, fused=True)
@@ -492,10 +494,12 @@ def test_flush_reads_the_results_of_a_replayed_graph():
     mon.finish_calibration()
     graph = capture()
     assert events(graph) == 0
-    with torch.no_grad():
-        model[0].weight[3, 5] += 100  # a weight goes bad in memory
+    weight[3, 5] += 100  # a weight goes bad in memory
     assert events(graph) == 1
     assert events(graph) == 1  # and again on the next replay
-    mon.refresh(model)  # had it been a real update: the graph keeps the old checksums
-    assert events(graph) >= 1
+    weight.copy_(good)
+    assert events(graph) == 0
+    weight.mul_(1.1)  # an optimizer step
+    mon.refresh(model)
+    assert events(graph) == 1  # the graph keeps the old checksums
     assert events(capture()) == 0
