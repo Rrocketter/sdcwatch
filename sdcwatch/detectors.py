@@ -121,7 +121,6 @@ class ABFTMonitor:
         self._mods = {}
         self._slots = {}  # fused: key -> index in self._res
         self._res = None  # fused: worst ratio per check since the last flush, on the device
-        self._res_dirty = False
         if fused:
             from . import triton_abft
             dev = next(model.parameters()).device
@@ -295,7 +294,6 @@ class ABFTMonitor:
             cx, cxabs = column_sums(x2.detach().t(), tf32=self.tf32)
             gw = abft_linear(gy.t(), x2.detach().t(), None, cx, cxabs, fault=fault, tf32=self.tf32,
                              res=res, slot=self._slots[name + "#bwd_w"], bsum=st["zero"], babs=st["zero"])[0]
-        self._res_dirty = True
         if not self.deferred:
             self.flush()
         return gx, gw
@@ -321,7 +319,6 @@ class ABFTMonitor:
             y, *stats = abft_linear(x2, w.detach(), None if b is None else b.detach(), **kw)
             holder["stats"] = tuple(stats)
         if inkernel:  # already compared inside the matmul kernel
-            self._res_dirty = True
             if not self.deferred:
                 self.flush()
         elif kw["store_sum"]:
@@ -345,7 +342,6 @@ class ABFTMonitor:
         y2d = out.detach().reshape(-1, m.out_features) if outpart is not None else None
         finalize(part, exp, bound, st["bsum"], st["babs"], m.in_features, m.out_features, y2d, outpart,
                  self._res, self._slots[name], self._slots[name + "#store"])
-        self._res_dirty = True
         if not self.deferred:
             self.flush()
 
@@ -359,11 +355,14 @@ class ABFTMonitor:
 
     @torch.no_grad()
     def flush(self) -> None:
-        """Read all pending results with one device sync and log any mismatches."""
-        if self._res_dirty and self._res is not None:  # None: no fused check has run yet
+        """Read all pending results with one device sync and log any mismatches.
+
+        The fused results are always read, even if no layer ran in Python since the
+        last flush: replaying a CUDA graph writes them without running any Python.
+        """
+        if self._res is not None:  # None: no fused check has run yet
             vals = self._res.tolist()  # the one sync
             self._res.zero_()
-            self._res_dirty = False
             for key, i in self._slots.items():
                 v = vals[i]
                 if v == 0.0:
@@ -396,7 +395,6 @@ class ABFTMonitor:
         self._mods = {}
         self._slots = {}
         self._res = None
-        self._res_dirty = False
 
 
 class WeightFingerprint:
