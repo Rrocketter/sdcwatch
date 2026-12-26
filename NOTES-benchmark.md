@@ -23,10 +23,10 @@ All other options are the defaults: 128 clean pairs and 2,000 faults per input t
 
 ## Checks before the full run
 
-- The 8 tests that came with the benchmark passed on the A4000, and so did the 30 new GPU tests in `tests/test_compare_vabft.py`. The whole test suite had 259 passed, 1 skipped.
+- The 8 tests that came with the benchmark passed on the A4000, and so did the 30 new GPU tests in `tests/test_compare_vabft.py`. The whole test suite, which ran beside the full run and again after it, had 259 passed, 1 skipped.
 - Clean runs of the same inputs give identical outputs and identical ratios.
 - An injected fault changes one output, in the hit row, and one tile sum, in the tile that holds the hit column.
-- The clean ratio in the script is not bit-identical to the one from `TritonBackend.checked_matmul`. The outputs are. The script adds the tile sums in another order than the kernel, and a clean ratio is only rounding noise, so it moves a little: 0.875x to 1.111x over 112 clean pairs, in both directions. With a large fault the two agree to 1e-5. The test allows 25% on clean runs. We left the script as it was.
+- The clean ratio in the script is not bit-identical to the one from `TritonBackend.checked_matmul`. The outputs are. It was 0.875x to 1.111x the kernel's over 108 clean pairs, in both directions. The likely cause is that the script adds the tile sums in another order than the kernel, and a clean ratio is only rounding noise. With a large fault the two agree to 1e-5. The test allows 25% on clean runs. We left the script as it was.
 - No bug was found in the benchmark.
 
 ## What the results show
@@ -61,15 +61,29 @@ Share of visible faults caught in bf16 at size 2048:
 
 Every number is lower on the GPU. The accumulator in the bf16 kernel is much noisier than the fp32 matmul that the emulation uses. For positive inputs it also drifts one way: on one N(1,1) pair and one |N(0,1)| pair, every one of the 2,048 row sums was below the exact value, by 3e-6 and 1.3e-5 of its size on average. The same values through the fp32 kernel, or through PyTorch in fp32, were off by at most 7e-8, with a drift of 1e-8 or less. This fits tensor cores that cut off low bits instead of rounding them, but we did not test the hardware any further.
 
-A limit set from clean noise has to make room for that drift. That is why sdcwatch loses the most on positive inputs. V-ABFT calibrates on positive inputs and its limit grows with the mean, so it loses less there.
+A limit set from clean noise has to make room for that drift, so sdcwatch loses the most on positive inputs. V-ABFT calibrates on positive inputs and its limit grows with the mean, so it loses less there.
 
 ## Limits of this comparison
 
-- "sdcwatch, same input" cannot raise a false alarm here. Its limit is 8x the largest clean ratio of the pairs it then judges, so its zeros are true by design.
+- "sdcwatch, same input" sets its limit to 8x the largest clean ratio of the pairs it then judges, so below the cap (next section) its zeros are true by design.
 - Faults are single bit flips in one accumulator value. No real faulty GPU was used.
 - The 95% intervals treat faults as independent, but 2,000 faults share 16 input pairs, so the true uncertainty is somewhat larger.
 - "Caught" looks at the row that was hit. A false alarm counts any row of the output.
 - One GPU model was tested.
+
+## The fixed cap of 8.0 on the sdcwatch limit
+
+sdcwatch never sets a limit above 8.0 (`MAX_THRESHOLD`). On positive inputs that cap was often what set the limit, so there the zeros are observed, not true by design. Largest clean ratio, from up to 32 of the same clean pairs:
+
+| Run | N(1,1) | \|N(0,1)\| |
+|---|---|---|
+| bf16, 1024 | 0.30 | 1.05, capped |
+| bf16, 2048 | 0.49 | 1.87, capped |
+| bf16, 4096 | 0.88 | 3.17, capped |
+| fp16, 2048 | 1.31, capped | 3.42, capped |
+| fp32, 2048 | 0.023 | 0.026 |
+
+The clean ratio on positive inputs grows by about 1.7x each time the size doubles. If that continues, healthy GPUs would pass 8.0 on |N(0,1)| somewhere above size 8192 in bf16, and earlier in fp16. We did not test those sizes. The other input types stayed far below the cap.
 
 ## All results
 

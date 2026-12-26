@@ -210,7 +210,7 @@ Visible faults caught in bf16 at size 2048, with 95% intervals. The last column 
 
 - **V-ABFT wins on inputs with a positive mean**, N(1,1) and |N(0,1)|, by 25 and 32 points. In fp32 it is also ahead on five of the six input types.
 - sdcwatch wins on heavy-tailed inputs and on N(1e-6,1). The other two are a tie.
-- "Same input" sets the limit on the inputs it then checks, as `sdcwatch check` does, so it cannot raise a false alarm in this test. V-ABFT with 256 columns had none either.
+- "Same input" sets the limit on the inputs it then checks, as `sdcwatch check` does, so false alarms are not expected there, and it had none. V-ABFT with 256 columns had none either.
 - "Frozen" sets the limit once on N(1e-6,1) and keeps it. This can happen to the in-run monitor when its data changes after calibration: it then flagged every clean pair of positive inputs.
 
 To repeat it on an NVIDIA GPU (about 33 minutes on an A4000):
