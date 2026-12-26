@@ -143,7 +143,7 @@ On any machine with internet access, get the code:
 
 ```bash
 git clone https://github.com/Rrocketter/sdcwatch
-# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.4.tar.gz
+# or download and unpack https://github.com/Rrocketter/sdcwatch/archive/refs/tags/v0.3.5.tar.gz
 ```
 
 Copy that folder to the GPU machine (scp, rsync, a shared filesystem). Then, from inside it:

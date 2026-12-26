@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.5 (2026-12-26)
+
+Result sharing is on by default again.
 
 - Changed: result sharing is on by default again, as in 0.3.1 to 0.3.3. `sdcwatch check` sends an anonymous summary to the project's server, and the first run that shares prints a one-line notice, unless you already saw it in 0.3.1 to 0.3.3. Turn it off with `SDCWATCH_TELEMETRY=0`, `DO_NOT_TRACK=1` or `sdcwatch telemetry off`. It stays off in CI, and it stays off if you turned it off before.
 
