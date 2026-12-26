@@ -37,6 +37,31 @@ def test_fault_changes_only_the_hit_tile():
     assert (part != c.part[3]).nonzero().flatten().tolist() == [70 // 64]
 
 
+def test_limit_terms_match_the_formula():
+    g = torch.Generator().manual_seed(3)
+    x, w = torch.randn(5, 40, generator=g) + 0.3, torch.randn(24, 40, generator=g) - 0.1
+    drift, rand = cv.limit_terms(x, w)
+    n = 24
+    mb = [sum(w[:, k].tolist()) / n for k in range(40)]
+    vb = [sum((v - mb[k]) ** 2 for v in w[:, k].tolist()) / n for k in range(40)]
+    for i in range(5):
+        r = x[i].tolist()
+        ma = sum(r) / 40
+        va = sum((v - ma) ** 2 for v in r) / 40
+        want = 2.5 * (n * ma ** 2 * sum(vb) + n ** 2 * va * sum(m * m for m in mb)) ** 0.5 + 2.5 * (n * va * sum(vb)) ** 0.5
+        assert float(drift[i]) == pytest.approx(n * abs(ma) * sum(map(abs, mb)), rel=1e-4)
+        assert float(rand[i]) == pytest.approx(want, rel=1e-4)
+
+
+def test_one_extreme_value_inflates_the_limit_less_than_v_abft():
+    x, w = cv.make_pair("U(-1,1)", 512, torch.float32, 5, torch.device("cpu"))
+    hot = x.clone()
+    hot[0, 0] = 100.0
+    new = float(sum(cv.limit_terms(hot, w))[0] / sum(cv.limit_terms(x, w))[0])
+    old = float(cv.vabft_bound(hot, w)[0] / cv.vabft_bound(x, w)[0])
+    assert new < old
+
+
 # The triton path on a real GPU. The CPU interpreter does not show real tile shapes, fused math or races.
 gpu = pytest.mark.skipif(not torch.cuda.is_available() or not cv.ta.available(torch.device("cuda")),
                          reason="needs Triton and a GPU")

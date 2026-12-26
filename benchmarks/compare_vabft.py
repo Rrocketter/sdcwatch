@@ -117,6 +117,22 @@ def vabft_bound(x, w):
     return t_det + t_23 + t_4
 
 
+def limit_terms(x, w):
+    """(drift term, random term) of the candidate sdcwatch limits, one value each per row of x.
+
+    The split into terms follows V-ABFT (Yiheng Gao and co-authors, arXiv:2602.08043). The change is
+    the true variance in place of the bound (max - mean)(mean - min), which one extreme value inflates.
+    """
+    n = w.shape[0]
+    x, w = x.float(), w.float()
+    va, ma = torch.var_mean(x, 1, correction=0)
+    vb, mb = torch.var_mean(w, 0, correction=0)
+    drift = n * ma.abs() * mb.abs().sum()
+    random_ = C_SIGMA * ((n * ma ** 2 * vb.sum() + n ** 2 * va * (mb ** 2).sum()).sqrt()
+                         + (n * va * vb.sum()).sqrt())
+    return drift, random_
+
+
 class Case:
     """One multiply: clean checksum data, everything the rules need, and fault runs."""
 
@@ -159,6 +175,11 @@ class Case:
     def bounds(self):
         b = torch.stack([vabft_bound(self.x, self.w[s:s + BLOCK]) for s in range(0, self.n, BLOCK)], 1)
         return vabft_bound(self.x, self.w), b
+
+    def terms(self):
+        """limit_terms for the full row, and per block of 256 columns: (drift, random, drift_b, random_b)."""
+        b = [limit_terms(self.x, self.w[s:s + BLOCK]) for s in range(0, self.n, BLOCK)]
+        return (*limit_terms(self.x, self.w), *(torch.stack(t, 1) for t in zip(*b)))
 
     def fault(self, row, col, bit, frac):
         """(partial sums of the hit row, did the stored output change?)"""
