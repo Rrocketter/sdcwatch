@@ -16,6 +16,8 @@ Rules
   sdcwatch, frozen 64x   the same with the old 64x margin (0.3.0 and earlier)
   V-ABFT, full row       Algorithm 1 over all N columns
   V-ABFT, 256 columns    Algorithm 1 on blocks of 256 columns, one check per block
+  V-ABFT, paper e_max    Algorithm 1 over all N columns with the paper's GPU e_max for fp32,
+                         5.0e-9 sqrt(N) + 1.2e-7, instead of our calibrated one (fp32 only)
 
 e_max for V-ABFT is calibrated as in section 3.6 of the paper: positive |N(1,1)| inputs,
 the largest |E| / |checksum| over all rows, plus 20%. Calibration, clean and fault runs
@@ -63,6 +65,7 @@ BLOCK = 256     # columns per block for the blocked variant
 GROUP = 4       # the health check calibrates on 4 random pairs
 RULES = ["sdcwatch, same input", "sdcwatch, frozen", "sdcwatch, frozen 64x",
          "V-ABFT, full row", "V-ABFT, 256 columns"]
+PAPER_RULE = "V-ABFT, paper e_max"  # extra rule, fp32 only
 BITS = [("sign", range(31, 32)), ("exponent", range(23, 31)),
         ("mantissa, high 7", range(16, 23)), ("mantissa, low 16", range(16))]
 
@@ -175,6 +178,11 @@ class Case:
         return self._tiles(acc), not bool(acc[col].to(self.x.dtype) == clean.to(self.x.dtype))
 
 
+def paper_e_max(n):
+    """The paper's fp32 e_max on a GPU, for rows of n columns."""
+    return 5.0e-9 * math.sqrt(n) + 1.2e-7
+
+
 def limit(margin, noise):
     return min(MAX_THRESHOLD, max(MIN_THRESHOLD, margin * noise))
 
@@ -190,6 +198,7 @@ def wilson(k, n):
 
 def run_size(size, a, dt, dev):
     t0 = time.time()
+    rules = RULES + [PAPER_RULE] if dt == torch.float32 else RULES
     # --- calibration: e_max for V-ABFT, one frozen limit for sdcwatch
     em = em_b = 0.0
     for s in range(a.emax_pairs):
@@ -204,12 +213,14 @@ def run_size(size, a, dt, dev):
         frozen = max(frozen, float(c.diffs(c.part)[0].max()))
     lim_fro, lim_64 = limit(CALIBRATION_MARGIN, frozen), limit(64.0, frozen)
     out = {"size": size, "e_max_full": em, "e_max_block": em_b, "frozen_noise": frozen, "dists": {}}
+    if PAPER_RULE in rules:
+        out["e_max_paper"] = paper_e_max(size)
     print(f"\nsize {size}: e_max {em:.3g} (full row), {em_b:.3g} (256 columns), frozen noise {frozen:.3g}", flush=True)
 
     for di, dist in enumerate(a.dists):
         rng = random.Random(7000 + di)
-        fa = {r: 0 for r in RULES}
-        hits = {r: {b: 0 for b, _ in BITS} for r in RULES}
+        fa = {r: 0 for r in rules}
+        hits = {r: {b: 0 for b, _ in BITS} for r in rules}
         vis = {b: 0 for b, _ in BITS}
         flips = 0
         pairs = max(GROUP, a.pairs - a.pairs % GROUP)
@@ -223,10 +234,13 @@ def run_size(size, a, dt, dev):
             def judge(ratio, e, eb, tf, tb):
                 bad = not bool(torch.isfinite(e).all())
                 worst = float("inf") if bad else float(ratio.max())
-                return {RULES[0]: not worst <= lim_same, RULES[1]: not worst <= lim_fro,  # noqa: B023
-                        RULES[2]: not worst <= lim_64,
-                        RULES[3]: bad or bool((e > em * tf).any()),
-                        RULES[4]: bad or bool((eb > em_b * tb).any())}
+                v = {RULES[0]: not worst <= lim_same, RULES[1]: not worst <= lim_fro,  # noqa: B023
+                     RULES[2]: not worst <= lim_64,
+                     RULES[3]: bad or bool((e > em * tf).any()),
+                     RULES[4]: bad or bool((eb > em_b * tb).any())}
+                if PAPER_RULE in rules:
+                    v[PAPER_RULE] = bad or bool((e > paper_e_max(size) * tf).any())
+                return v
 
             for c, d in zip(group, clean):
                 tf, tb = c.bounds()
@@ -247,7 +261,7 @@ def run_size(size, a, dt, dev):
         nv = sum(vis.values())
         res = {"clean_pairs": pairs, "flips": flips, "visible": nv, "visible_by_bits": vis, "rules": {}}
         print(f"  {dist}: {nv} of {flips} faults visible")
-        for r in RULES:
+        for r in rules:
             k = sum(hits[r].values())
             res["rules"][r] = {"caught": k, "caught_ci": wilson(k, nv), "caught_by_bits": hits[r],
                                "false_alarms": fa[r]}
@@ -262,11 +276,12 @@ def markdown(rep):
          f"{rep['device']}, backend `{rep['backend']}`, {rep['dtype']}, sdcwatch {rep['sdcwatch']}, torch {rep['torch']}.",
          "V-ABFT is our implementation of Algorithm 1 in arXiv:2602.08043, not the authors' code.", ""]
     for s in rep["sizes"]:
+        rules = list(next(iter(s["dists"].values()))["rules"])
         L += [f"## Size {s['size']}", "", "Visible faults caught (95% interval), and clean pairs with a false alarm:", "",
-              "| Inputs | " + " | ".join(RULES) + " |", "|---|" + "---|" * len(RULES)]
+              "| Inputs | " + " | ".join(rules) + " |", "|---|" + "---|" * len(rules)]
         for d, r in s["dists"].items():
             cells = []
-            for q in RULES:
+            for q in rules:
                 v = r["rules"][q]
                 lo, hi = v["caught_ci"]
                 cells.append(f"{100 * v['caught'] / max(r['visible'], 1):.1f}% ({100 * lo:.0f} to {100 * hi:.0f}), "

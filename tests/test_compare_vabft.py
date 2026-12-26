@@ -16,7 +16,7 @@ _s.loader.exec_module(cv)
 @pytest.mark.parametrize("n,paper", [(128, 9.19e-5), (256, 2.09e-4), (512, 4.93e-4), (1024, 1.19e-3)])
 def test_threshold_matches_table_5(n, paper):
     torch.manual_seed(0)
-    e_max = 5.0e-9 * n ** 0.5 + 1.2e-7
+    e_max = cv.paper_e_max(n)
     t = [e_max * float(cv.vabft_bound(torch.rand(n, n) * 2 - 1, torch.rand(n, n) * 2 - 1).mean()) for _ in range(5)]
     assert sum(t) / 5 == pytest.approx(paper, rel=0.05)
 
