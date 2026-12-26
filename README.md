@@ -258,7 +258,7 @@ It runs back-to-back check cycles of every number format and input pattern, with
 | `--backend torch` | Plain PyTorch, works on any device but is less sensitive |
 | `--device cpu` | Test the CPU, for example to try it on a laptop. Without this flag, a machine with no visible GPU exits with `2` |
 | `--json report.json` | Save the full report |
-| `--share` | Print an anonymous summary you can share |
+| `--share` | Send an anonymous summary of this run to the project (off by default) |
 
 To record GPU temperature, clocks and power, install `nvidia-ml-py` (`pip install "sdcwatch[nvml]"`).
 
