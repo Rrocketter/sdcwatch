@@ -44,14 +44,17 @@ def server():
 
 
 def test_order_of_switches(env):
-    assert telemetry.decide() == (True, "default")
-    env.setenv("CI", "true")
+    assert telemetry.decide() == (False, "default")
+    assert telemetry.enabled(flag=True) is True
+    telemetry.write_config(notice_shown=True)  # written by 0.3.1 to 0.3.3, which shared by default
     assert telemetry.enabled() is False
-    assert telemetry.enabled(flag=True) is True  # --share still works in CI
-    env.delenv("CI")
+    telemetry.write_config(telemetry=True)
+    assert telemetry.enabled() is True
     telemetry.write_config(telemetry=False)
     assert telemetry.enabled() is False
     assert telemetry.enabled(flag=True) is True
+    env.setenv("SDCWATCH_TELEMETRY", "1")
+    assert telemetry.enabled() is True
     env.setenv("DO_NOT_TRACK", "1")
     assert telemetry.enabled(flag=True) is False
     env.delenv("DO_NOT_TRACK")
@@ -59,19 +62,21 @@ def test_order_of_switches(env):
     assert telemetry.enabled(flag=True) is False  # the env opt-out always wins
 
 
-def test_default_run_without_server_sends_and_prints_nothing(env, rep, capsys):
-    assert telemetry.maybe_share(rep) is None
-    assert capsys.readouterr().err == ""
-
-
-def test_default_run_with_server_sends_once_with_a_one_time_notice(env, rep, server, capsys):
+def test_a_default_check_sends_prints_and_stores_nothing(env, server, capsys, tmp_path):
     url, got = server
     env.setattr(telemetry, "DEFAULT_URL", url)
-    assert telemetry.maybe_share(rep) is None
-    assert "SDCWATCH_TELEMETRY=0" in capsys.readouterr().err
-    assert telemetry.maybe_share(rep) is None
-    assert capsys.readouterr().err == ""  # the notice shows only once
-    assert len(got) == 2 and got[0] == telemetry.build_payload(rep)
+    assert main(["check", "--device", "cpu", "--seconds", "0.2", "--size", "32"]) == 0
+    out, err = capsys.readouterr()
+    assert got == [] and "hare" not in out + err
+    assert list(tmp_path.iterdir()) == []  # not even an install ID
+
+
+def test_turning_it_on_shares_each_check(env, rep, server):
+    url, got = server
+    env.setattr(telemetry, "DEFAULT_URL", url)
+    assert main(["telemetry", "on"]) == 0
+    assert "HTTP 204" in telemetry.maybe_share(rep)
+    assert got == [telemetry.build_payload(rep)]
 
 
 def test_opt_out_sends_nothing(env, rep, server):
@@ -93,6 +98,7 @@ def test_explicit_share_reports_status(env, rep, server):
 
 def test_a_dead_server_never_breaks_the_check(env, rep, capsys):
     env.setattr(telemetry, "DEFAULT_URL", "http://127.0.0.1:9/v1/report")
+    env.setenv("SDCWATCH_TELEMETRY", "1")
     assert telemetry.maybe_share(rep, timeout=0.5) is None
     assert "not affected" in telemetry.maybe_share(rep, flag=True, timeout=0.5)
 
@@ -100,6 +106,9 @@ def test_a_dead_server_never_breaks_the_check(env, rep, capsys):
 def test_status_command(env, capsys):
     assert main(["telemetry"]) == 0
     out = capsys.readouterr().out
-    assert "ON (default)" in out and "sends nothing" in out
+    assert "OFF (default)" in out and "telemetry on" in out
+    assert main(["telemetry", "on"]) == 0
+    out = capsys.readouterr().out
+    assert "ON" in out and "telemetry off" in out
     assert main(["telemetry", "off"]) == 0
     assert "OFF" in capsys.readouterr().out

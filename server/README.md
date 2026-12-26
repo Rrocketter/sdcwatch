@@ -54,7 +54,7 @@ The report URL is the Worker URL plus `/v1/report`.
 export SDCWATCH_TELEMETRY_URL=https://sdcwatch-telemetry.<your-subdomain>.workers.dev/v1/report
 ```
 
-To make it the default for everyone, set that URL in `sdcwatch/telemetry.py`.
+To make it the server for everyone who turns sharing on, set that URL in `sdcwatch/telemetry.py`.
 
 ## Dashboard
 
