@@ -1,6 +1,6 @@
 ---
 name: Share your results
-about: Post an anonymous health check summary from real hardware
+about: Post a health check result from real hardware
 title: "Results: <GPU model> x <count>"
 labels: results
 ---
@@ -9,8 +9,8 @@ labels: results
 
 **Did anything fail?** If yes, did you confirm it another way (DCGM diagnostics, a crashed job, the provider replaced the GPU)?
 
-**Summary** (paste the output of `sdcwatch check --share`):
+**Result** (paste the output of `sdcwatch check`; this issue is public, and an error message in the output can contain file paths):
 
-```json
+```
 
 ```
