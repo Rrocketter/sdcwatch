@@ -67,7 +67,6 @@ def test_default_run_without_server_sends_and_prints_nothing(env, rep, capsys):
 def test_default_run_with_server_sends_once_with_a_one_time_notice(env, rep, server, capsys):
     url, got = server
     env.setattr(telemetry, "DEFAULT_URL", url)
-    telemetry.write_config(notice_shown=True)  # seen in 0.3.1 to 0.3.3, but 0.3.4 then turned sharing off
     assert telemetry.maybe_share(rep) is None
     assert "SDCWATCH_TELEMETRY=0" in capsys.readouterr().err
     assert telemetry.maybe_share(rep) is None

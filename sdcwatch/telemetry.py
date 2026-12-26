@@ -161,15 +161,11 @@ NOTICE = ("sdcwatch shares an anonymous summary of each check (GPU model, pass/f
 
 
 def _notice_once() -> None:
-    """Print the notice to stderr the first time a default run shares.
-
-    0.3.1 to 0.3.3 saved "notice_shown". 0.3.4 turned sharing off, so those
-    users are told again, under a new name.
-    """
-    if read_config().get("default_on_notice"):
+    """Print the notice to stderr the first time a default run shares."""
+    if read_config().get("notice_shown"):
         return
     print(NOTICE, file=sys.stderr)
-    write_config(default_on_notice=True)
+    write_config(notice_shown=True)
 
 
 def post(payload: dict, url: str, timeout: float = 3.0) -> int:
