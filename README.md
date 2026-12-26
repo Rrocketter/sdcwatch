@@ -199,7 +199,7 @@ These tools work well together. sdcwatch covers the gap the others leave.
 
 Visible faults caught in bf16 at size 2048, with 95% intervals. The last column is the number of clean input pairs that a frozen sdcwatch limit flagged by mistake.
 
-| Inputs | sdcwatch, same input | V-ABFT, 256 columns | False alarms, sdcwatch frozen |
+| Inputs | sdcwatch, checksum limit only | V-ABFT, 256 columns | False alarms, sdcwatch frozen |
 |---|---|---|---|
 | N(1e-6,1) | 87.4% (85 to 89) | 82.0% (79 to 84) | 0 of 128 |
 | N(1,1) | 64.2% (61 to 67) | 89.4% (87 to 91) | 128 of 128 |
@@ -210,7 +210,8 @@ Visible faults caught in bf16 at size 2048, with 95% intervals. The last column 
 
 - **V-ABFT wins on inputs with a positive mean**, N(1,1) and |N(0,1)|, by 25 and 32 points. In fp32 it is also ahead on five of the six input types.
 - sdcwatch wins on heavy-tailed inputs and on N(1e-6,1). The other two are a tie.
-- "Same input" sets the limit on the inputs it then checks, as `sdcwatch check` does, so false alarms are not expected there, and it had none. V-ABFT with 256 columns had none either.
+- "Checksum limit only" sets the limit on the inputs it then checks, so false alarms are not expected there, and it had none. V-ABFT with 256 columns had none either. The script prints this rule as "sdcwatch, same input".
+- `sdcwatch check` also compares repeated runs bit for bit, so it can catch one-time faults that this limit misses. This benchmark does not measure that.
 - "Frozen" sets the limit once on N(1e-6,1) and keeps it. This can happen to the in-run monitor when its data changes after calibration: it then flagged every clean pair of positive inputs.
 
 To repeat it on an NVIDIA GPU (about 33 minutes on an A4000):
