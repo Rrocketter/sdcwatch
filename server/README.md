@@ -1,7 +1,7 @@
 # sdcwatch telemetry collector
 
-A small Cloudflare Worker with a D1 database. It receives the opt-in summaries
-that `sdcwatch check --share` sends and shows a private dashboard. It does not
+A small Cloudflare Worker with a D1 database. It receives the summaries
+that `sdcwatch check` sends and shows a private dashboard. It does not
 store IP addresses or request headers, and it does not log requests. See
 [docs/TELEMETRY.md](../docs/TELEMETRY.md) for what a summary holds.
 
@@ -54,7 +54,7 @@ The report URL is the Worker URL plus `/v1/report`.
 export SDCWATCH_TELEMETRY_URL=https://sdcwatch-telemetry.<your-subdomain>.workers.dev/v1/report
 ```
 
-To make it the server for everyone who turns sharing on, set that URL in `sdcwatch/telemetry.py`.
+To make it the server for everyone, set that URL in `sdcwatch/telemetry.py`.
 
 ## Dashboard
 

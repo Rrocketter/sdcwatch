@@ -58,9 +58,9 @@ You cannot test a detector for rare hardware faults by waiting for them. So inje
 
 The self-test flips one bit per dtype and pattern, at the largest output of row `size // 3`. In 0.1.x the site was fixed, so the margin over the limit depended on the value that happened to sit there. The flip must make that output nearly vanish, not grow: a flip that makes an output huge passes even a loose limit. The Triton backend therefore flips bit 28 of the fp32 accumulator when it is set (the 0.1.x flip), and otherwise the highest exponent bit that is set. Either way the output shrinks by 2^32 or more. That is the hard case, the flip that the fixed limit of 0.1.0 missed: at 2048 x 2048 these flips score about 5 to 15, under 8, while the calibrated limit on the A4000s was about 0.06. The torch backend checks bf16 and fp16 outputs only after rounding, and there a flip that shrinks the output can stay under the limit at size 2048. That is its known weakness, so in those two dtypes it flips the highest exponent bit that is 0, which makes the output larger. How often random flips are caught is measured by the benchmarks, not by the self-test.
 
-## 10. Result sharing is opt-in
+## 10. Result sharing is on by default
 
-Many open source infra tools collect anonymous usage data by default with an opt-out. We chose opt-in. The people we most want running sdcwatch are cloud operators, and their first question is "what does this send off my cluster." The honest answer has to be "nothing, unless you ask it to." The payload is a short, documented JSON object with no hostnames or identifiers, and it prints in full when no server is set, so anyone can read exactly what would be sent. See [TELEMETRY.md](TELEMETRY.md).
+Almost no data on silent GPU failures is public, and sharing by default collects more of it. The cost is that cloud operators, who we most want running sdcwatch, will ask "what does this send off my cluster." So the first run that shares says so and how to turn it off, one environment variable turns it off for good, and it stays off in CI. Version 0.3.4 was opt-in. The payload is a short, documented JSON object with no hostnames, only a random install ID, and it prints in full when no server is set, so anyone can read exactly what would be sent. See [TELEMETRY.md](TELEMETRY.md).
 
 ## 11. Read-only and no root
 

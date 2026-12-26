@@ -258,7 +258,7 @@ It runs back-to-back check cycles of every number format and input pattern, with
 | `--backend torch` | Plain PyTorch, works on any device but is less sensitive |
 | `--device cpu` | Test the CPU, for example to try it on a laptop. Without this flag, a machine with no visible GPU exits with `2` |
 | `--json report.json` | Save the full report |
-| `--share` | Send an anonymous summary of this run to the project (off by default) |
+| `--share` | Send an anonymous summary of this run to the project, even in CI or after `sdcwatch telemetry off` |
 
 To record GPU temperature, clocks and power, install `nvidia-ml-py` (`pip install "sdcwatch[nvml]"`).
 
@@ -291,7 +291,7 @@ Real numbers on how often GPUs fail silently are almost never published. You can
 sdcwatch check --share
 ```
 
-This sends a short anonymous summary (GPU model, pass or fail, software versions, nothing that identifies you or your machine) to the project's results server. Without `--share`, sdcwatch sends nothing unless you turned sharing on with `sdcwatch telemetry on` or `SDCWATCH_TELEMETRY=1`. Exactly what is included is listed in [docs/TELEMETRY.md](docs/TELEMETRY.md).
+This sends a short anonymous summary (GPU model, pass or fail, software versions, nothing that identifies you or your machine) to the project's results server. A normal `sdcwatch check` also sends it, except in CI and in version 0.3.4. To turn that off, run `sdcwatch telemetry off` or set `SDCWATCH_TELEMETRY=0`. Exactly what is included is listed in [docs/TELEMETRY.md](docs/TELEMETRY.md).
 
 ## Learn more
 
