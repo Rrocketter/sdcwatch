@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.6 (2026-12-27)
+
+The health check now finds more faults that are there from the start of a check, most of all in bf16.
+
+- Fixed: a wrong output that was there from the start could still pass in bf16. Yiheng Gao found a case on an H100: a sign flip at output (1389, 2038) of random case #3, bf16, size 2048, which turned +0.992 into -0.992 on every run. The warm-up compared only the 32 rows with the largest row-sum error with the CPU reference, and this row ranked about 274th, because the rounding of 2048 bf16 outputs moves a row sum as much as the fault did. The warm-up now compares every output, up to size 2048. The new tests fail on 0.3.5 with this exact case.
+- On an RTX A4000 at size 2048, with random flips in the kernel that were present from the start, bf16 sign flips found went from 92.7% to 99.7%, and flips of the highest mantissa bit from 66.6% to 99.2%. fp16 gained 0.4 and 2.7 points, and fp32 did not change. No clean input was reported wrong. `NOTES-v0.3.6.md` has the full table and what is still missed.
+- Above size 2048, where a full reference is slow on machines with few CPU cores, the warm-up ranks the rows by the sums of 64-column blocks and compares the worst 32 rows. At size 4096 that finds 97.7% of the bf16 sign flips (91.4% before) and 90.0% of the mantissa flips (50.3% before).
+- The CPU reference is made once per input pair and used for every GPU. The default check starts about 0.6 s later than before, and a check of every dtype and pattern at size 2048 about 4 s later (10 s with 4 CPU threads).
+
 ## 0.3.5 (2026-12-26)
 
 Result sharing is on by default again.
