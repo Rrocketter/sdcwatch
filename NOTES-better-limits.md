@@ -590,9 +590,11 @@ This check does not see everything. It looks at a sample of the rows, and it acc
 
 | CPU threads | bf16 | fp16 | fp32 |
 |---|---|---|---|
-| 2 | 8.5 s | 9.2 s | 12.9 to 13.7 s |
-| 8 | 7.6 s | 7.0 s | 10.6 to 10.9 s |
-| 20 | 8.1 s | 7.8 s | 18.5 to 22.8 s |
+| 2 | 8.8 to 9.4 s | 8.0 to 9.0 s | 15.1 to 16.3 s |
+| 8 | 7.6 to 8.5 s | 7.3 to 7.5 s | 11.2 to 12.2 s |
+| 20 | 8.6 to 13.0 s | 11.4 to 13.7 s | 13.8 to 19.3 s |
+
+These are two runs each. The server has 20 cores and about 20 were in use, so 20 threads compete with other jobs, and that is slower. The first version took 17 to 18 s there in bf16 and fp16.
 
 With the tight limit and 8 threads it took 8.1 s in bf16 and 8.6 s in fp16, and Pythia-410M took 4.8 s and 4.5 s. This happens once per calibration, also with the option off. Three things made it faster:
 
@@ -600,7 +602,7 @@ With the tight limit and 8 threads it took 8.1 s in bf16 and 8.6 s in fp16, and 
 - The CPU works on the whole weight matrix in its own memory layout, with fewer copies.
 - A layer is checked again only when its ratio rises by more than 1.25 times. This is the one thing that was given up. Without it, bf16 and fp16 take 10 to 13 s and fp32 14 to 20 s.
 
-fp32 is still above 10 s. What is left is mostly the copy of the weights and two products per check. Getting below 10 s would mean checking fewer layers, or not checking the backward multiplies during calibration.
+bf16 and fp16 are below 10 s with 2 and 8 threads, but not always with 20 on the busy server. fp32 is still above 10 s. What is left is mostly the copy of the weights and two products per check. Getting below 10 s would mean checking fewer layers, or not checking the backward multiplies during calibration.
 
 **Whole-model runs.** After calibration on 8 windows, 16 other windows gave 0 false alarms in 14,400 checks per dtype with SmolLM2 (bf16, fp16 and fp32) and 0 in 6,208 per dtype with Pythia (bf16 and fp16). Forward checks used the tight limit in bf16 and fp16. Calibration widened it on one layer, to 1.01 (`benchmarks/monitor_model.py`).
 
