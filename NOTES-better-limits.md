@@ -1,6 +1,6 @@
 # Notes: a tighter checksum limit for sdcwatch
 
-This is a prototype in the benchmark only. The sdcwatch package has not changed.
+The first sections describe a prototype in the benchmark. The last ones describe the option that came out of it, `ABFTMonitor(..., limit="tight")`. It is off by default.
 
 The idea of building a limit from separate drift and random terms comes from V-ABFT by Yiheng Gao and co-authors ([arXiv:2602.08043](https://arxiv.org/abs/2602.08043)). V-ABFT in this repository is our own implementation, not their code. We do not claim that anything here is new research.
 
@@ -460,6 +460,188 @@ a and b are the bf16 and fp16 formulas in the table above. Nothing is calibrated
 **Part 2, the first confirmation again** (`--fresh-seeds 2`, seeds 500,000,000 and up): sizes 1024, 2048 and 4096, six input types, 256 clean pairs and 2,000 faults each. SmolLM2-360M uses layers 6, 14, 22 and 30 and test windows 200 to 247. No earlier run used these layers or this text.
 
 **Pass rules:** 0 false alarms in both parts, and no drop of more than 1 point against the current limit in part 2, for any input type, size or dtype, or for SmolLM2 as a whole. A gain whose 95% interval includes zero is reported as "no clear change". The test runs once. If it fails, the new limit stays in the benchmark and is not built.
+
+## Second confirmation: passed
+
+The test ran once, on 2026-12-26, with the formula and the rules above. All 40 parts finished.
+
+**Part 1, shapes and offsets:** 0 false alarms in 22,680 clean pairs per dtype. The largest clean difference was 0.69 of the limit in bf16 and 0.70 in fp16.
+
+**Part 2, faults:** 0 false alarms in 9,216 clean pairs. The largest clean difference was 0.66 of the limit. The smallest change against the current limit was +0.3 points, so nothing got worse. Of the 36 changes, 12 have an interval that includes zero.
+
+"Full row" is the shipped form. The 256-column form passed the first test, but by estimate it was too slow, so it was not built. The full row was chosen after that test and then confirmed on new seeds. No table here shows 256-column results of our limit as results of the shipped option. The V-ABFT columns are our own implementation of the method in arXiv:2602.08043.
+
+### bf16, size 1024
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1024 visible) | 94.7%, 0/256 | 97.0%, 0/256 | +2.2 (+0.5 to +4.0) | 84.2%, 0/256 | 90.1%, 0/256 |
+| N(1,1) (986 visible) | 79.4%, 0/256 | 87.6%, 0/256 | +8.2 (+5.0 to +11.5) | 88.6%, 0/256 | 96.5%, 0/256 |
+| U(-1,1) (1016 visible) | 95.0%, 0/256 | 96.2%, 0/256 | +1.2 (-0.6 to +3.0), no clear change | 91.9%, 0/256 | 95.0%, 0/256 |
+| truncated N(0,1) (1020 visible) | 94.8%, 0/256 | 96.8%, 0/256 | +2.0 (+0.2 to +3.8) | 91.7%, 0/256 | 94.6%, 0/256 |
+| \|N(0,1)\| (963 visible) | 71.9%, 0/256 | 87.1%, 0/256 | +15.3 (+11.7 to +18.8) | 89.1%, 0/256 | 96.2%, 0/256 |
+| heavy tail (t3) (999 visible) | 89.7%, 0/256 | 95.9%, 0/256 | +6.2 (+4.0 to +8.5) | 68.5%, 0/256 | 79.0%, 0/256 |
+
+### bf16, size 2048
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1013 visible) | 87.9%, 0/256 | 92.0%, 0/256 | +4.1 (+1.5 to +6.8) | 68.1%, 0/256 | 81.0%, 0/256 |
+| N(1,1) (990 visible) | 62.8%, 0/256 | 69.7%, 0/256 | +6.9 (+2.7 to +11.0) | 70.1%, 0/256 | 90.1%, 0/256 |
+| U(-1,1) (1016 visible) | 89.3%, 0/256 | 90.9%, 0/256 | +1.7 (-0.9 to +4.3), no clear change | 77.9%, 0/256 | 89.3%, 0/256 |
+| truncated N(0,1) (1028 visible) | 87.5%, 0/256 | 90.3%, 0/256 | +2.8 (+0.1 to +5.6) | 76.5%, 0/256 | 87.5%, 0/256 |
+| \|N(0,1)\| (952 visible) | 63.1%, 0/256 | 74.3%, 0/256 | +11.1 (+7.0 to +15.2) | 77.6%, 0/256 | 93.3%, 0/256 |
+| heavy tail (t3) (1032 visible) | 79.7%, 0/256 | 89.0%, 0/256 | +9.2 (+6.1 to +12.3) | 48.0%, 0/256 | 63.6%, 0/256 |
+
+### bf16, size 4096
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1031 visible) | 76.2%, 0/256 | 81.2%, 0/256 | +4.9 (+1.4 to +8.5) | 57.3%, 0/256 | 70.5%, 0/256 |
+| N(1,1) (970 visible) | 47.0%, 0/256 | 53.8%, 0/256 | +6.8 (+2.4 to +11.2) | 56.2%, 0/256 | 85.5%, 0/256 |
+| U(-1,1) (1020 visible) | 78.6%, 0/256 | 81.3%, 0/256 | +2.6 (-0.8 to +6.1), no clear change | 65.5%, 0/256 | 78.8%, 0/256 |
+| truncated N(0,1) (1014 visible) | 78.8%, 0/256 | 81.9%, 0/256 | +3.1 (-0.4 to +6.5), no clear change | 67.4%, 0/256 | 78.9%, 0/256 |
+| \|N(0,1)\| (951 visible) | 50.1%, 0/256 | 59.9%, 0/256 | +9.9 (+5.4 to +14.3) | 63.9%, 0/256 | 89.2%, 0/256 |
+| heavy tail (t3) (1012 visible) | 67.0%, 0/256 | 80.0%, 0/256 | +13.0 (+9.2 to +16.8) | 33.3%, 0/256 | 55.3%, 0/256 |
+
+### fp16, size 1024
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1214 visible) | 82.8%, 0/256 | 83.9%, 0/256 | +1.2 (-1.8 to +4.1), no clear change | 60.8%, 0/256 | 68.5%, 0/256 |
+| N(1,1) (1173 visible) | 57.7%, 0/256 | 67.9%, 0/256 | +10.2 (+6.3 to +14.1) | 68.0%, 0/256 | 78.3%, 0/256 |
+| U(-1,1) (1207 visible) | 79.5%, 0/256 | 82.4%, 0/256 | +2.9 (-0.2 to +6.0), no clear change | 68.6%, 0/256 | 74.5%, 0/256 |
+| truncated N(0,1) (1192 visible) | 82.3%, 0/256 | 85.0%, 0/256 | +2.7 (-0.3 to +5.7), no clear change | 70.0%, 0/256 | 75.7%, 0/256 |
+| \|N(0,1)\| (1164 visible) | 58.3%, 0/256 | 67.3%, 0/256 | +8.9 (+5.0 to +12.8) | 69.6%, 0/256 | 79.1%, 0/256 |
+| heavy tail (t3) (1194 visible) | 76.5%, 0/256 | 82.3%, 0/256 | +5.8 (+2.5 to +9.0) | 50.6%, 0/256 | 58.6%, 0/256 |
+
+### fp16, size 2048
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1207 visible) | 74.1%, 0/256 | 75.7%, 0/256 | +1.7 (-1.8 to +5.1), no clear change | 51.0%, 0/256 | 62.2%, 0/256 |
+| N(1,1) (1160 visible) | 46.6%, 0/256 | 56.6%, 0/256 | +10.0 (+5.9 to +14.0) | 56.7%, 0/256 | 74.8%, 0/256 |
+| U(-1,1) (1187 visible) | 71.4%, 0/256 | 76.1%, 0/256 | +4.6 (+1.1 to +8.2) | 62.0%, 0/256 | 71.3%, 0/256 |
+| truncated N(0,1) (1211 visible) | 72.9%, 0/256 | 75.5%, 0/256 | +2.6 (-0.9 to +6.0), no clear change | 60.9%, 0/256 | 70.4%, 0/256 |
+| \|N(0,1)\| (1149 visible) | 53.4%, 0/256 | 56.6%, 0/256 | +3.2 (-0.8 to +7.3), no clear change | 59.1%, 0/256 | 75.2%, 0/256 |
+| heavy tail (t3) (1208 visible) | 68.3%, 0/256 | 73.9%, 0/256 | +5.6 (+2.0 to +9.2) | 35.5%, 0/256 | 49.3%, 0/256 |
+
+### fp16, size 4096
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1209 visible) | 63.9%, 0/256 | 66.6%, 0/256 | +2.7 (-1.1 to +6.5), no clear change | 43.8%, 0/256 | 54.5%, 0/256 |
+| N(1,1) (1155 visible) | 38.6%, 0/256 | 43.1%, 0/256 | +4.5 (+0.5 to +8.5) | 44.6%, 0/256 | 68.7%, 0/256 |
+| U(-1,1) (1192 visible) | 61.5%, 0/256 | 66.6%, 0/256 | +5.1 (+1.3 to +8.9) | 51.3%, 0/256 | 61.7%, 0/256 |
+| truncated N(0,1) (1199 visible) | 63.4%, 0/256 | 67.2%, 0/256 | +3.8 (+0.0 to +7.6) | 52.4%, 0/256 | 64.1%, 0/256 |
+| \|N(0,1)\| (1149 visible) | 44.4%, 0/256 | 44.7%, 0/256 | +0.3 (-3.7 to +4.4), no clear change | 48.1%, 0/256 | 69.8%, 0/256 |
+| heavy tail (t3) (1212 visible) | 56.2%, 0/256 | 64.5%, 0/256 | +8.3 (+4.4 to +12.2) | 24.2%, 0/256 | 42.3%, 0/256 |
+
+### Where V-ABFT is better
+
+- V-ABFT with 256 columns catches more faults on inputs with a positive mean, at every size and in both dtypes. In bf16 at size 4096 it catches 85.5% on N(1,1) against 53.8%, and 89.2% against 59.9% on |N(0,1)|. In fp16 on |N(0,1)| it is 69.8% against 44.7%.
+- V-ABFT on the full row is also ahead on |N(0,1)| in every table, by 2 to 4 points, and it is level or slightly ahead on N(1,1).
+- On the other four input types the new limit catches more than both.
+
+### SmolLM2-360M, layers 6, 14, 22 and 30, test windows 200 to 247
+
+| dtype | Visible faults | Current limit | New limit, full row | V-ABFT, full row | V-ABFT, 256 columns | Largest clean / limit |
+|---|---|---|---|---|---|---|
+| bf16 | 789 | 86.9% | 92.8% | 65.5% | 74.4% | 0.23 |
+| fp16 | 930 | 74.9% | 79.4% | 47.0% | 56.7% | 0.15 |
+
+No rule had a false alarm in 768 clean multiplies per dtype.
+
+## A second language model
+
+Pythia-410M has another architecture (GPT-NeoX). We ran the forward check on layers 0, 4, 8, 12, 16 and 23 with 32 windows of WikiText-2, in two parts per dtype. This was not part of the pass rules.
+
+| dtype | Part | Visible faults | Current limit | New limit, full row | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|---|
+| bf16 | 1 | 596 | 82.4% | 88.3% | 71.0% | 81.4% |
+| bf16 | 2 | 587 | 81.6% | 87.4% | 67.8% | 78.5% |
+| fp16 | 1 | 707 | 73.3% | 75.0% | 52.8% | 62.5% |
+| fp16 | 2 | 717 | 69.5% | 71.0% | 48.1% | 60.4% |
+
+There were 0 false alarms in 768 clean multiplies per dtype. The largest clean difference was 0.59 of the limit in bf16 and 0.41 in fp16, much closer to the limit than in SmolLM2. Both came from the last layer, `mlp.dense_4h_to_h` in layer 23. The gain in fp16 is small.
+
+## The option in the monitor
+
+`ABFTMonitor(model, log, fused=True, limit="tight")` turns the new limit on. The default is `limit="standard"`, the calibrated limit from before.
+
+- The tight limit is used for forward checks in bf16 and fp16 with up to 4096 inputs. Backward checks, the store re-read, wider layers, fp32 and TF32 keep the standard limit. `limit_report()` prints the limit of every check.
+- On a GPU model other than the RTX A4000 the option prints a warning. `scripts/check_new_gpu.py` tests another GPU model. It took 54 seconds on the A4000, writes one JSON file and sends nothing.
+- With the option off, a test compares this version with 0.3.5: outputs, gradients, ratios, thresholds and events are bit-identical for bf16, fp16 and fp32. The check of the calibration is the one intended change. It adds an error when a layer was wrong during calibration.
+- x^2 and c2 can overflow or underflow in fp32. The kernel keeps two scaled sums, and tests cover bf16 values from 1e-30 to 1e30 and fp16 values near its largest.
+
+**Kernel against Python copy.** The benchmark tables use a Python copy of the formula. We ran part 2 again on the same pairs and faults, and also judged each case with the limit inside the kernel (`--real-kernel`). They agreed on 48,627 of 48,635 verdicts. The 8 others were faults within 1.3% of the limit, such as 1.0017 against 0.9889. The two add up fp32 numbers in a different order. No rate moved by more than 0.3 points, and the kernel had 0 false alarms in 9,216 clean pairs. This is not a third confirmation, because the seeds were not new.
+
+## Calibration must not learn from a fault
+
+A GPU that is already faulty during calibration would set a wide limit and hide its own fault. Yiheng Gao found this problem in the health check. The monitor had it too.
+
+During calibration, the monitor now compares up to 32 rows of a layer's output with a float64 product on the CPU. It does this the first time, and again each time the layer sets a new largest clean ratio. It also compares the stored checksum, and rejects a ratio above 16 (more for the standard limit above K = 2048). If anything is wrong, `finish_calibration()` raises `CalibrationError`, names the layer and sets no limits.
+
+Tests inject three faults that are present in every multiply of a layer: a flipped sign bit, a flipped high mantissa bit and a stuck output column. All are reported, for the standard and the tight limit, for backward checks and for the unfused monitor.
+
+This check does not see everything. It looks at a sample of the rows, and it accepts errors as large as the rounding errors we measured. A small fault that is always there can still pass.
+
+**Time.** With SmolLM2-360M (225 layers, 900 checks per step, forward and backward), 8 calibration steps took 36 s in bf16, 52 s in fp16 and 45 s in fp32. The same 8 steps take about 3 s without calibration. With Pythia-410M it was 31 s and 43 s against about 1 s. Nearly all of it is CPU work, and it happens once.
+
+**Whole-model runs.** After calibration on 8 windows, 16 other windows gave 0 false alarms in 14,400 checks per dtype with SmolLM2 (bf16, fp16 and fp32) and 0 in 6,208 per dtype with Pythia (bf16 and fp16). Forward checks used the tight limit in bf16 and fp16. Calibration widened it on one layer, to 1.01 (`benchmarks/monitor_model.py`).
+
+### The calibration margin
+
+A tight layer already has a limit, so calibration can only make it wider: `max(1, 1.5 x the largest clean ratio)`. We chose 1.5 on development seeds, with 4 pairs for calibration and 12 for the test, 144 test pairs per row. Each cell shows false alarms, then faults caught.
+
+| Inputs | bf16, no calibration | bf16, 1.25 | bf16, 1.5 | bf16, 2 | bf16, 3 | fp16, no calibration | fp16, 1.25 | fp16, 1.5 | fp16, 2 | fp16, 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| log-normal, sigma 2, x and w | 74, 91.3% | 0, 75.6% | 0, 73.1% | 0, 66.9% | 0, 63.6% | 0, 66.2% | 0, 66.2% | 0, 65.5% | 0, 62.7% | 0, 60.6% |
+| constant, x and w | 0, 76.4% | 0, 76.4% | 0, 76.4% | 0, 76.4% | 0, 74.8% | 0, 66.1% | 0, 66.1% | 0, 66.1% | 0, 65.4% | 0, 60.7% |
+| constant rows, x and w | 60, 97.1% | 0, 94.7% | 0, 94.3% | 0, 94.3% | 0, 93.0% | 114, 96.2% | 0, 81.5% | 0, 79.1% | 0, 77.7% | 0, 73.5% |
+| positive x, an offset per output in w | 36, 99.2% | 0, 99.2% | 0, 99.2% | 0, 99.2% | 0, 98.0% | 36, 92.3% | 0, 91.2% | 0, 91.2% | 0, 90.8% | 0, 87.0% |
+| \|N(0,1)\| | 0, 81.2% | 0, 81.2% | 0, 81.2% | 0, 79.5% | 0, 76.6% | 0, 65.4% | 0, 65.4% | 0, 65.4% | 0, 62.2% | 0, 58.3% |
+| N(0,1) | 0, 91.0% | 0, 91.0% | 0, 91.0% | 0, 91.0% | 0, 91.0% | 0, 80.4% | 0, 80.4% | 0, 80.4% | 0, 80.4% | 0, 80.4% |
+| N(1,1) | 0, 78.6% | 0, 78.6% | 0, 78.6% | 0, 78.6% | 0, 78.6% | 0, 64.2% | 0, 64.2% | 0, 64.2% | 0, 64.2% | 0, 64.2% |
+| heavy tail (t3) | 0, 95.1% | 0, 95.1% | 0, 95.1% | 0, 95.1% | 0, 95.1% | 0, 83.9% | 0, 83.9% | 0, 83.9% | 0, 83.9% | 0, 83.9% |
+
+Without calibration the tight limit gives many false alarms on the hard inputs. Every margin removed them. 1.25 was enough here, and 1.5 leaves room for data that changes later. On ordinary inputs calibration changes nothing.
+
+## Slowdown
+
+TinyGPT in bf16 against plain PyTorch on RTX A4000 cards. Each round ran 0.3.5, the option off and the option on after each other on the same card, for 2 to 4 rounds. The cells show the lowest and highest result.
+
+| | 0.3.5 | Option off | Option on |
+|---|---|---|---|
+| Large, inference | 1.06x to 1.10x | 1.05x to 1.10x | 1.05x to 1.09x |
+| Large, training step, forward check | 1.07x | 1.06x to 1.07x | **1.30x to 1.31x** |
+| Large, training step, forward and backward check | 1.16x to 1.17x | 1.14x to 1.16x | 1.40x to 1.41x |
+| Large, inference, with the store re-read | 1.09x to 1.11x | 1.08x to 1.13x | 1.08x to 1.10x |
+| Medium, inference | 1.05x to 1.07x | 1.06x | 1.06x to 1.09x |
+| Medium, inference, with the store re-read | 1.37x to 1.42x | 1.38x to 1.72x | 1.39x to 1.49x |
+| Medium, training step, forward check | 1.08x to 1.49x | 1.10x to 1.57x | 1.39x to 1.56x |
+| Medium, training step, forward and backward check | 1.40x to 1.79x | 1.46x to 1.93x | 1.60x to 1.62x |
+
+The option adds no measurable cost to inference. With the option off, the speed is that of 0.3.5.
+
+**Training with the option on is too slow.** Our rule for this version was at most 1.10x for the large model, and it takes about 1.31x. The check in the kernel is not the cause. After every optimizer step, `refresh()` computes sqrt(c2 + 0.1 c^2) again, in float64, which this GPU does slowly. `refresh()` takes 69 ms with the option on and 19.5 ms with it off. The work stopped at this point, and the package was not changed.
+
+A timing outside the package shows a likely fix. With fp32 sums, computing all vectors of the large model takes 10.8 ms, against 10.3 ms for the standard limit and 93 ms now. The results differ by at most 2.4e-7. fp32 sums overflow or vanish for bf16 weights around 1e19 and up or 1e-19 and down, so the fix needs a safe path for those.
+
+The medium training numbers vary a lot between runs, also in 0.3.5. We did not look into it.
+
+## Where the tight limit fails
+
+- **Narrow layers in fp32.** The fp32 formula gave clean differences up to 2.05 times the limit at K = 4096, N = 64 and 41.7 times at K = 65536, N = 1. This is why fp32 and TF32 keep the old limit.
+- **Weight offsets.** Without the 0.1 c^2 part, an offset in the weights gave up to 12.24 times the limit. The c^2 part fixed this for offsets in the weights alone.
+- **dL/dW.** Real weight gradients of SmolLM2 gave up to 2.65 times the limit in bf16 and 3.92 times in fp16, with 8 and 14 false alarms in 1,420 multiplies. This is why backward checks keep the old limit.
+- **Offsets in both x and w.** When x has an offset and every output has weights with an offset of its own, the clean difference reached 5.75 times the limit in bf16 and 5.92 in fp16. This can also happen in a forward multiply. We did not see it in two language models. Calibration covers it if the calibration data shows it. Otherwise the option gives false alarms.
+
+## Before this can be the default
+
+- Runs on more GPU models. a and b come from one GPU model and one kernel configuration. So does the explanation of the drift: tensor cores cut low bits toward zero, so losses on positive inputs add up.
+- Runs on more language models, and on models that are not language models.
+- A fix for offsets in both x and w.
 
 ## Ideas for later
 
