@@ -399,6 +399,44 @@ The confirmed formula also failed for K = 4 and K = 8 on N(1,1) inputs, with sco
 
 The proposed formula is not confirmed. The test on new seeds above belongs to the formula without the c^2 term. The seeds reserved for the narrow and wide layers, 400,000,000 and up, have not been used.
 
+## Trying to break the proposed formula, 2026-12-26
+
+We looked for clean inputs that give false alarms with c2 + 0.1 c^2. Everything here uses development seeds and `benchmarks/break_limit.py`. The search found real ones: the weight gradients of SmolLM2-360M go over the limit. So the formula was not taken to a final test, and the seeds from 400,000,000 up are still unused.
+
+Largest clean error divided by the limit. A value over 1 is a false alarm. "0.03" and "0.3" show the same inputs with a different share of c^2.
+
+| Kind of input | bf16: 0.03 | bf16: 0.1 | bf16: 0.3 | fp16: 0.03 | fp16: 0.1 | fp16: 0.3 |
+|---|---|---|---|---|---|---|
+| Offset in w only | 0.70 | 0.42 | 0.25 | 0.59 | 0.36 | 0.22 |
+| Offset in x only | 0.17 | 0.17 | 0.16 | 0.15 | 0.15 | 0.13 |
+| Offset in x and w | 5.77 | **5.75** | 5.70 | 5.94 | **5.92** | 5.87 |
+| ReLU, in x or w | 0.63 | 0.37 | 0.32 | 0.58 | 0.37 | 0.37 |
+| 99% zeros, or one-hot rows | 0.32 | 0.18 | 0.13 | 0.13 | 0.10 | 0.09 |
+| A few columns 100x or 1000x larger | 0.92 | 0.52 | 0.34 | 0.83 | 0.47 | 0.28 |
+| Rank 1 or 4, with and without an offset | 0.81 | 0.56 | 0.56 | 0.66 | 0.64 | 0.64 |
+| K = 1 to 16 with N up to 32768, and N = 1 | 0.74 | 0.64 | 0.64 | 0.66 | 0.66 | 0.66 |
+| SmolLM2, forward | 0.45 | 0.35 | 0.26 | 0.33 | 0.23 | 0.17 |
+| SmolLM2, dL/dx | 0.55 | 0.55 | 0.54 | 0.55 | 0.55 | 0.54 |
+| SmolLM2, dL/dW | 2.67 | **2.65** | 2.61 | 3.92 | **3.92** | 3.91 |
+| Known: log-normal with sigma 2 in x and w | 1.40 | 1.34 | 1.25 | 0.76 | 0.73 | 0.69 |
+| Known: constant rows in x and w | 2.30 | 2.30 | 2.30 | 3.29 | 3.29 | 3.29 |
+
+A second run on SmolLM2 used more layers and two more windows of text. Its largest values were 0.37 forward, 0.44 for dL/dx and 2.39 for dL/dW in bf16, and 0.23, 0.37 and 2.61 in fp16. Over both runs, the forward check and dL/dx had no false alarms in 1,420 multiplies per dtype. dL/dW had 8 in bf16 and 14 in fp16.
+
+### Why it fails
+
+The failures share one pattern. Each output has weights with an offset of its own, and x has an offset too. Every output then has a large drift, but the outputs have different signs. They cancel in x . c, while the drifts do not cancel exactly. Neither term of the limit sees this.
+
+dL/dW has this pattern by nature. There the activations take the place of w, and one feature can keep the same sign over all tokens. The gradient of the output head takes the place of x, and for most words it is a small positive probability at every token.
+
+A larger share of c^2 does not help, as the table shows.
+
+With random inputs, the size of the offset matters. In the forward direction, the largest offset of one output in SmolLM2 was 0.14 of the spread of its weights. At K up to 4096, the largest score with offsets up to 0.3 was 0.88, and scores over 1 started at 0.5. At K = 16384 they started at 0.2.
+
+### Why 0.1
+
+When the errors of all outputs line up, the limit must cover about N times the error of one output. The c^2 part gives 3 sqrt(share) times b in that case. A share of 0.1 gives 0.95 b, 0.03 gives 0.52 b and 0.3 gives 1.64 b. b is already the largest error seen for one output, so 0.1 is the smallest round value that covers it. For offsets in w alone, 0.03 left a largest score of 0.70, and 0.1 left 0.42. A share of 0.3 lowered it to 0.25, but it caught up to 1.4 points fewer faults than the confirmed formula, against 0.6 points for 0.1.
+
 ## Ideas for later
 
 - Subtract the expected drift instead of making the limit wider. This may help the full row on positive inputs.
