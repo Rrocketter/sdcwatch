@@ -543,6 +543,17 @@ def test_calibration_from_a_graph_replay_sets_limits_with_a_warning(limit):
             assert mon.finish_calibration() == limits
 
 
+def test_a_layer_is_checked_again_only_when_its_ratio_rises_clearly(monkeypatch):
+    log, mon = _monitor(_net())
+    seen = []
+    monkeypatch.setattr("sdcwatch.detectors._reference_error", lambda *a: seen.append(1))
+    x = w = y = torch.zeros(2, 2)
+    mon.start_calibration()
+    for ratio, checks in ((0.10, 1), (0.05, 1), (0.12, 1), (0.13, 2), (0.15, 2), (0.17, 3), (float("inf"), 4)):
+        mon._check_calibration("0", ratio, x, w, None, y)
+        assert len(seen) == checks, ratio
+
+
 def test_a_nan_input_does_not_stop_the_calibration():
     m = _net()
     log, mon = _monitor(m)
