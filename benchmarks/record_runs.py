@@ -35,9 +35,8 @@ def pair(name, m, k, n, dt, seed, dev):
 def clean_record(c):
     ratio, e, eb = c.diffs(c.part)
     tf, tb = c.bounds()
-    d, r, db, rb = c.terms()
-    return dict(ratio=ratio, e=e, eb=eb, tf=tf, tb=tb, d=d, r=r, db=db, rb=rb,
-                exp=c.exp.abs(), expb=c.exp_b.abs())
+    t = {f"{f} {i}": v for f, pair_ in c.terms().items() for i, v in enumerate(pair_)}
+    return dict(t, ratio=ratio, e=e, eb=eb, tf=tf, tb=tb, exp=c.exp.abs(), expb=c.exp_b.abs())
 
 
 def fault_records(c, rec, n, rng, index):
@@ -48,7 +47,7 @@ def fault_records(c, rec, n, rng, index):
         part, visible = c.fault(row, col, bit, rng.random())
         if visible:
             ratio, e, eb = c.diffs(part, row)
-            v = {q: rec[q][row] for q in ("tf", "tb", "d", "r", "db", "rb")}
+            v = {q: t[row] for q, t in rec.items() if q[0] in "BCt"}
             out.append(dict(v, ratio=ratio, e=e, eb=eb, bit=torch.tensor(bit), pair=torch.tensor(index)))
     return out
 

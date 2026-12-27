@@ -70,13 +70,24 @@ def test_new_rules_refuse_the_final_seeds(monkeypatch, capsys):
 
 
 def test_new_scores_flag_bad_values():
-    coef = {"full": (1.0, 1.0), "block": (1.0, 1.0)}
-    one, zero = torch.ones(3), torch.zeros(3)
+    coef = dict.fromkeys(cv.FORMS, (1.0, 1.0))
     e = torch.tensor([0.0, float("nan"), float("inf")])
-    s = cv.new_scores(e, e[:, None], (one, one, one[:, None], one[:, None]), coef)
-    assert s["full"].tolist() == s["block"][:, 0].tolist() == [0.0, float("inf"), float("inf")]
-    s = cv.new_scores(zero, zero[:, None], (zero, zero, zero[:, None], zero[:, None]), coef)  # zero rows
-    assert s["full"].tolist() == [0.0] * 3 and float(s["block"].max()) == 0.0
+    for size in (1.0, 0.0):  # 0 is a row of zeros: no limit, no difference, no alarm
+        t = torch.full((3,), size)
+        s = cv.new_scores(e, e[:, None], {f: (t, t) if "full" in f else (t[:, None], t[:, None]) for f in cv.FORMS}, coef)
+        for f in cv.FORMS:
+            assert s[f].flatten().tolist() == [0.0, float("inf"), float("inf")]
+
+
+def test_form_c_terms_match_the_formula():
+    x, w = cv.make_pair("heavy tail (t3)", 512, torch.float32, 6, torch.device("cpu"))
+    t = cv.Case(x, w, "torch").terms()
+    for f, blocks in (("C full", [slice(0, 512)]), ("C 256", [slice(0, 256), slice(256, 512)])):
+        for j, sl in enumerate(blocks):
+            d, q = (v.view(512, -1)[:, j] for v in t[f])
+            xd, wd = x.double(), w[sl].double()
+            assert torch.allclose(d.double(), (xd @ wd.sum(0)).abs(), rtol=1e-3, atol=1e-2)
+            assert torch.allclose(q.double(), (xd ** 2 @ (wd ** 2).sum(0)).sqrt(), rtol=1e-4)
 
 
 # The triton path on a real GPU. The CPU interpreter does not show real tile shapes, fused math or races.

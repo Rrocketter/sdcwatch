@@ -19,12 +19,13 @@ Rules
   V-ABFT, paper e_max    Algorithm 1 over all N columns with the paper's GPU e_max for fp32,
                          5.0e-9 sqrt(N) + 1.2e-7, instead of our calibrated one (fp32 only)
 
-New rules (--new-rules), a candidate for sdcwatch. The terms follow V-ABFT, with the true variance in
-place of its bound, and with one coefficient for each of the two terms (see limit_terms):
-  limit = 2 a (drift term) + 6 b (random term)     256 columns; 1.5 a and 3 b for the full row
-  a = largest |E| / drift term on |N(0,1)| pairs, b = largest |E| / random term on N(1e-6,1) pairs
-  new limit, 256 columns / full row    a and b set once, then used on everything
-  new, same input, 256 / full          the same split, scaled to 3x the noise of the inputs it then checks
+New rules (--new-rules), candidates for sdcwatch. limit = Ma a (drift term) + Mb b (random term)
+  new B   drift N |mean x| sum|mean w|, random term from the true variances of x and w (see limit_terms).
+          The split into terms follows V-ABFT, with the true variance in place of its bound.
+  new C   drift |x . c|, the expected row sum; random sqrt(x^2 . c2), c2 = sum of w^2 per column
+  a = largest |E| / drift term on |N(0,1)| pairs, b = largest |E| / random term on N(1e-6,1) pairs,
+  set once and then used on everything. Ma and Mb are the margins in NEW_MARGINS.
+  "same input" uses the same split, scaled to 3x the noise of the inputs it then checks.
 
 e_max for V-ABFT is calibrated as in section 3.6 of the paper: positive |N(1,1)| inputs,
 the largest |E| / |checksum| over all rows, plus 20%. Calibration, clean and fault runs
@@ -73,8 +74,9 @@ GROUP = 4       # the health check calibrates on 4 random pairs
 RULES = ["sdcwatch, same input", "sdcwatch, frozen", "sdcwatch, frozen 64x",
          "V-ABFT, full row", "V-ABFT, 256 columns"]
 PAPER_RULE = "V-ABFT, paper e_max"  # extra rule, fp32 only
-NEW_RULES = ["new limit, 256 columns", "new limit, full row", "new, same input, 256", "new, same input, full"]
-NEW_MARGINS = {"block": (2.0, 6.0), "full": (1.5, 3.0)}  # (drift, random), chosen on development seeds
+FORMS = ["B 256", "B full", "C 256", "C full"]
+NEW_RULES = [f"new {f}" for f in FORMS] + [f"new {f}, same input" for f in FORMS]
+NEW_MARGINS = {"B 256": (2.0, 6.0), "B full": (1.5, 3.0), "C 256": (2.0, 4.0), "C full": (2.0, 3.0)}  # (Ma, Mb)
 NEW_SAME = 3.0        # margin of the same-input form
 NEW_CALIBRATION = 32  # pairs of each kind
 DEV_SEEDS = 80_000_000  # added to every seed by --dev-seeds, so nothing overlaps with the final test
@@ -189,9 +191,13 @@ class Case:
         return vabft_bound(self.x, self.w), b
 
     def terms(self):
-        """limit_terms for the full row, and per block of 256 columns: (drift, random, drift_b, random_b)."""
-        b = [limit_terms(self.x, self.w[s:s + BLOCK]) for s in range(0, self.n, BLOCK)]
-        return (*limit_terms(self.x, self.w), *(torch.stack(t, 1) for t in zip(*b)))
+        """{form: (drift term, random term)}, per row, or per row and block of 256 columns."""
+        starts = range(0, self.n, BLOCK)
+        b = [limit_terms(self.x, self.w[s:s + BLOCK]) for s in starts]
+        c2 = torch.stack([(self.w[s:s + BLOCK].float() ** 2).sum(0) for s in starts], 1)  # [K, blocks]
+        q = self.xf ** 2 @ c2
+        return {"B 256": tuple(torch.stack(t, 1) for t in zip(*b)), "B full": limit_terms(self.x, self.w),
+                "C 256": (self.exp_b.abs(), q.sqrt()), "C full": (self.exp.abs(), q.sum(1).sqrt())}
 
     def fault(self, row, col, bit, frac):
         """(partial sums of the hit row, did the stored output change?)"""
@@ -220,27 +226,30 @@ def limit(margin, noise):
     return min(MAX_THRESHOLD, max(MIN_THRESHOLD, margin * noise))
 
 
-def new_coefficients(size, dt, backend, dev, offset):
-    """{"full" or "block": (a, b)} without the margins, from positive and from zero-average inputs."""
-    a, b = {"full": 0.0, "block": 0.0}, {"full": 0.0, "block": 0.0}
-    for dist, seed, best in (("|N(0,1)|", 4_000_000, a), ("N(1e-6,1)", 5_000_000, b)):
-        for s in range(NEW_CALIBRATION):
-            c = Case(*make_pair(dist, size, dt, offset + seed + s, dev), backend)
+def coefficients(positive, zero):
+    """{form: (a, b)} without the margins, from positive cases and from cases that average to zero."""
+    out = {f: [0.0, 0.0] for f in FORMS}
+    for i, cases in enumerate((positive, zero)):
+        for c in cases:
             _, e, eb = c.diffs(c.part)
-            d, r, db, rb = c.terms()
-            best["full"] = max(best["full"], float((e / (d if best is a else r)).max()))
-            best["block"] = max(best["block"], float((eb / (db if best is a else rb)).max()))
-    return {k: (a[k], b[k]) for k in a}
+            for f, t in c.terms().items():
+                out[f][i] = max(out[f][i], float(((e if f.endswith("full") else eb) / t[i]).max()))
+    return {f: tuple(v) for f, v in out.items()}
+
+
+def new_coefficients(size, dt, backend, dev, offset):
+    def cases(dist, seed):
+        return (Case(*make_pair(dist, size, dt, offset + seed + s, dev), backend) for s in range(NEW_CALIBRATION))
+    return coefficients(cases("|N(0,1)|", 4_000_000), cases("N(1e-6,1)", 5_000_000))
 
 
 def new_scores(e, eb, terms, coef):
-    """|difference| / limit with the margins included: over 1 is an alarm. {"full": per row, "block": ...}"""
-    d, r, db, rb = terms
+    """{form: |difference| / limit}, margins included, so over 1 is an alarm."""
     out = {}
-    for key, diff, dt_, rt in (("full", e, d, r), ("block", eb, db, rb)):
-        (a, b), (ma, mb) = coef[key], NEW_MARGINS[key]
-        q = diff / (ma * a * dt_ + mb * b * rt + 1e-30)
-        out[key] = torch.where(torch.isfinite(q), q, torch.full_like(q, float("inf")))
+    for f, (d, r) in terms.items():
+        (a, b), (ma, mb) = coef[f], NEW_MARGINS[f]
+        q = (e if f.endswith("full") else eb) / (ma * a * d + mb * b * r + 1e-30)
+        out[f] = torch.where(torch.isfinite(q), q, torch.full_like(q, float("inf")))
     return out
 
 
@@ -282,7 +291,7 @@ def run_size(size, a, dt, dev):
 
     for dist in a.dists:
         di = list(DISTS).index(dist)  # not the position in --dists, so a part of the run uses the same seeds
-        largest = {k: 0.0 for k in NEW_RULES[:2]}
+        largest = dict.fromkeys(FORMS, 0.0)
         rng = random.Random(off + 7000 + di)
         fa = {r: 0 for r in rules}
         hits = {r: {b: 0 for b, _ in BITS} for r in rules}
@@ -299,9 +308,9 @@ def run_size(size, a, dt, dev):
             if a.new_rules:
                 terms = [c.terms() for c in group]
                 scores = [new_scores(e, eb, t, coef) for (_, e, eb), t in zip(clean, terms)]
-                same = {k: NEW_SAME * max(float(s[k].max()) for s in scores) for k in ("full", "block")}
-                for name, k in zip(NEW_RULES, ("block", "full")):
-                    largest[name] = max(largest[name], max(float(s[k].max()) for s in scores))
+                same = {k: NEW_SAME * max(float(s[k].max()) for s in scores) for k in FORMS}
+                for k in FORMS:
+                    largest[k] = max(largest[k], same[k] / NEW_SAME)
 
             def judge(ratio, e, eb, tf, tb, t):
                 bad = not bool(torch.isfinite(e).all())
@@ -314,8 +323,7 @@ def run_size(size, a, dt, dev):
                     v[PAPER_RULE] = bad or bool((e > paper_e_max(size) * tf).any())
                 if a.new_rules:
                     s = {k: float(q.max()) for k, q in new_scores(e, eb, t, coef).items()}
-                    v.update(zip(NEW_RULES, (not s["block"] <= 1, not s["full"] <= 1,
-                                             not s["block"] <= same["block"], not s["full"] <= same["full"])))  # noqa: B023
+                    v.update(zip(NEW_RULES, [not s[k] <= 1 for k in FORMS] + [not s[k] <= same[k] for k in FORMS]))  # noqa: B023
                 return v
 
             for j, (c, d) in enumerate(zip(group, clean)):
@@ -333,7 +341,7 @@ def run_size(size, a, dt, dev):
                         continue
                     name = next(b for b, r in BITS if bit in r)
                     vis[name] += 1
-                    for r, v in judge(*c.diffs(part, row), tf[row], tb[row], t and [q[row] for q in t]).items():
+                    for r, v in judge(*c.diffs(part, row), tf[row], tb[row], t and {k: (q[0][row], q[1][row]) for k, q in t.items()}).items():
                         hits[r][name] += v
         nv = sum(vis.values())
         res = {"clean_pairs": pairs, "flips": flips, "visible": nv, "visible_by_bits": vis, "rules": {}}
