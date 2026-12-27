@@ -571,7 +571,7 @@ There were 0 false alarms in 768 clean multiplies per dtype. The largest clean d
 
 - The tight limit is used for forward checks in bf16 and fp16 with up to 4096 inputs. Backward checks, the store re-read, wider layers, fp32 and TF32 keep the standard limit. `limit_report()` prints the limit of every check.
 - On a GPU model other than the RTX A4000 the option prints a warning. `scripts/check_new_gpu.py` tests another GPU model. It took 54 seconds on the A4000, writes one JSON file and sends nothing.
-- With the option off, a test compares this version with 0.3.5: outputs, gradients, ratios, thresholds and events are bit-identical for bf16, fp16 and fp32. The check of the calibration is the one intended change. It makes calibration slower, and `finish_calibration()` can now raise an error. It also raises one if a layer's largest ratio came from a CUDA graph replay, because that output cannot be checked.
+- With the option off, a test compares this version with 0.3.5: outputs, gradients, ratios, thresholds and events are bit-identical for bf16, fp16 and fp32. The check of the calibration is the one intended change. It makes calibration slower, and `finish_calibration()` can now raise an error. If a layer's largest ratio came from a CUDA graph replay, that output cannot be checked. The layer still gets a limit, and a warning says that it was not verified.
 - x^2 and c2 can overflow or underflow in fp32. The kernel keeps two scaled sums, and tests cover bf16 values from 1e-30 to 1e30 and fp16 values near its largest.
 
 **Kernel against Python copy.** The benchmark tables use a Python copy of the formula. We ran part 2 again on the same pairs and faults, and also judged each case with the limit inside the kernel (`--real-kernel`). They agreed on 48,627 of 48,635 verdicts. The 8 others were faults within 1.3% of the limit, such as 1.0017 against 0.9889. The two add up fp32 numbers in a different order. No rate moved by more than 0.3 points, and the kernel had 0 false alarms in 9,216 clean pairs. This is not a third confirmation, because the seeds were not new.
@@ -580,13 +580,27 @@ There were 0 false alarms in 768 clean multiplies per dtype. The largest clean d
 
 A GPU that is already faulty during calibration would set a wide limit and hide its own fault. Yiheng Gao found this problem in the health check. The monitor had it too.
 
-During calibration, the monitor now compares up to 32 rows of a layer's output with a float64 product on the CPU. It does this the first time, and again each time the layer sets a new largest clean ratio. It also compares the stored checksum, and rejects a ratio above 16 (more for the standard limit above K = 2048). The largest clean ratios we could make on purpose were 10.8 for the standard limit at K = 4096, where the bound is 22.6, and 8.6 for the tight limit. So the room is about a factor of two. If anything is wrong, `finish_calibration()` raises `CalibrationError`, names the layer and sets no limits.
+During calibration, the monitor now compares up to 32 rows of a layer's output with a float64 product on the CPU. It does this the first time, and again when the layer's clean ratio rises to more than 1.25 times the last checked one. It also compares the stored checksum, and rejects a ratio above 16 (more for the standard limit above K = 2048). The largest clean ratios we could make on purpose were 10.8 for the standard limit at K = 4096, where the bound is 22.6, and 8.6 for the tight limit. So the room is about a factor of two. If anything is wrong, `finish_calibration()` raises `CalibrationError`, names the layer and sets no limits.
 
 Tests inject three faults that are present in every multiply of a layer: a flipped sign bit, a flipped high mantissa bit and a stuck output column. All are reported, for the standard and the tight limit, for backward checks and for the unfused monitor.
 
-This check does not see everything. It looks at a sample of the rows, and it accepts errors as large as the rounding errors we measured. A small fault that is always there can still pass.
+This check does not see everything. It looks at a sample of the rows, and it accepts errors as large as the rounding errors we measured. A small fault that is always there can still pass. The health check had the same gap: Yiheng Gao found a sign flip there whose row ranked about 274th of 2048, and 0.3.6 checks every row for that reason. The monitor still checks 32 rows, because its layers and batches can be much larger. A fault that starts during calibration can also raise a limit by up to 1.25 times without being seen.
 
-**Time.** With SmolLM2-360M (225 layers, 900 checks per step, forward and backward), 8 calibration steps took 36 s in bf16, 52 s in fp16 and 45 s in fp32. The same 8 steps take about 3 s without calibration. With Pythia-410M it was 31 s and 43 s against about 1 s. Nearly all of it is CPU work, and it happens once.
+**Time.** Calibration takes 8 steps with SmolLM2-360M (225 layers, 900 checks per step, forward and backward). The first version took 36 s in bf16, 52 s in fp16 and 45 s in fp32 with 2 CPU threads. The same steps take about 2.5 s without calibration. Now, with the standard limit, on a server with other jobs:
+
+| CPU threads | bf16 | fp16 | fp32 |
+|---|---|---|---|
+| 2 | 8.5 s | 9.2 s | 12.9 to 13.7 s |
+| 8 | 7.6 s | 7.0 s | 10.6 to 10.9 s |
+| 20 | 8.1 s | 7.8 s | 18.5 to 22.8 s |
+
+With the tight limit and 8 threads it took 8.1 s in bf16 and 8.6 s in fp16, and Pythia-410M took 4.8 s and 4.5 s. This happens once per calibration, also with the option off. Three things made it faster:
+
+- The first pass is an fp32 product on the CPU with half of the tolerance. Its own rounding error is far below the other half. Only outputs that do not pass get the exact float64 check. In 1,680 cases, 994 of them wrong and some close to the tolerance, the verdicts were the same as before.
+- The CPU works on the whole weight matrix in its own memory layout, with fewer copies.
+- A layer is checked again only when its ratio rises by more than 1.25 times. This is the one thing that was given up. Without it, bf16 and fp16 take 10 to 13 s and fp32 14 to 20 s.
+
+fp32 is still above 10 s. What is left is mostly the copy of the weights and two products per check. Getting below 10 s would mean checking fewer layers, or not checking the backward multiplies during calibration.
 
 **Whole-model runs.** After calibration on 8 windows, 16 other windows gave 0 false alarms in 14,400 checks per dtype with SmolLM2 (bf16, fp16 and fp32) and 0 in 6,208 per dtype with Pythia (bf16 and fp16). Forward checks used the tight limit in bf16 and fp16. Calibration widened it on one layer, to 1.01 (`benchmarks/monitor_model.py`).
 
@@ -609,26 +623,22 @@ Without calibration the tight limit gives many false alarms on the hard inputs. 
 
 ## Slowdown
 
-TinyGPT in bf16 against plain PyTorch on RTX A4000 cards. Each round ran 0.3.5, the option off and the option on after each other on the same card, for 2 to 4 rounds. The cells show the lowest and highest result. A few files of round 2 were written twice by mistake, by runs on two cards. The ranges include both.
+TinyGPT in bf16 against plain PyTorch on one RTX A4000, three rounds, with the option off and on in turn. The cells show the lowest and highest result.
 
-| | 0.3.5 | Option off | Option on |
+| | Option off | Option on | Option on, first version |
 |---|---|---|---|
-| Large, inference | 1.06x to 1.10x | 1.05x to 1.10x | 1.05x to 1.09x |
-| Large, training step, forward check | 1.07x | 1.06x to 1.07x | **1.30x to 1.31x** |
-| Large, training step, forward and backward check | 1.16x to 1.17x | 1.14x to 1.16x | 1.40x to 1.41x |
-| Large, inference, with the store re-read | 1.09x to 1.11x | 1.08x to 1.13x | 1.08x to 1.10x |
-| Medium, inference | 1.05x to 1.07x | 1.06x | 1.06x to 1.09x |
-| Medium, inference, with the store re-read | 1.37x to 1.42x | 1.38x to 1.72x | 1.39x to 1.49x |
-| Medium, training step, forward check | 1.08x to 1.49x | 1.10x to 1.57x | 1.39x to 1.56x |
-| Medium, training step, forward and backward check | 1.40x to 1.79x | 1.46x to 1.93x | 1.60x to 1.62x |
+| Large, inference | 1.07x to 1.09x | 1.07x to 1.09x | 1.05x to 1.09x |
+| Large, inference, with the store re-read | 1.08x to 1.11x | 1.07x to 1.11x | 1.08x to 1.10x |
+| Large, training step, forward check | 1.06x to 1.07x | **1.09x to 1.10x** | 1.30x to 1.31x |
+| Large, training step, forward and backward check | 1.14x to 1.16x | 1.18x to 1.19x | 1.40x to 1.41x |
+| Medium, training step, forward check | 1.09x to 1.47x | 1.35x to 1.82x | 1.39x to 1.56x |
+| Medium, training step, forward and backward check | 1.43x to 1.80x | 1.62x to 2.23x | 1.60x to 1.62x |
 
-The option adds no measurable cost to inference. With the option off, the speed is that of 0.3.5.
+Our rule was at most 1.10x for the large model. The three runs gave 1.097x, 1.088x and 1.098x, just below it. An earlier comparison with 0.3.5 found no difference with the option off (large training step 1.07x in 0.3.5, 1.06x to 1.07x with the option off).
 
-**Training with the option on is too slow.** Our rule for this version was at most 1.10x for the large model, and it takes about 1.31x. The check in the kernel is not the cause. After every optimizer step, `refresh()` computes sqrt(c2 + 0.1 c^2) again, in float64, which this GPU does slowly. `refresh()` takes 69 ms with the option on and 19.5 ms with it off. The work stopped at this point, and the package was not changed.
+The first version was slow because `refresh()` summed the weights in float64 after every optimizer step. Now it sums in fp32. The results differ from float64 by at most 2.4e-7, far less than any margin, but the confirmation runs used float64. In bf16 the squares of weights above about 1e19 or below about 1e-15 can overflow or vanish in fp32. One flag per layer reports this, all flags are read with one sync, and only the inputs concerned are summed again in float64.
 
-A timing outside the package shows a likely fix. With fp32 sums, computing all vectors of the large model takes 10.8 ms, against 10.3 ms for the standard limit and 93 ms now. The results differ by at most 2.4e-7. fp32 sums overflow or vanish for bf16 weights around 1e19 and up or 1e-19 and down, so the fix needs a safe path for those.
-
-The medium training numbers vary a lot between runs, also in 0.3.5. We did not look into it.
+**The option is still expensive for training small models.** On the medium model it was slower than the option off in every round. These timings vary a lot between runs, also in 0.3.5. We did not optimize this further.
 
 ## Where the tight limit fails
 
@@ -637,11 +647,11 @@ The medium training numbers vary a lot between runs, also in 0.3.5. We did not l
 - **dL/dW.** Real weight gradients of SmolLM2 gave up to 2.65 times the limit in bf16 and 3.92 times in fp16, with 8 and 14 false alarms in 1,420 multiplies. This is why backward checks keep the old limit.
 - **Offsets in both x and w.** When x has an offset and every output has weights with an offset of its own, the clean difference reached 5.75 times the limit in bf16 and 5.92 in fp16. This can also happen in a forward multiply. We did not see it in two language models. Calibration covers it if the calibration data shows it. Otherwise the option gives false alarms.
 
-- **Tiny fp16 values.** When nearly all weights of a layer are below about 3e-6, fp16 has only a few steps left for them, and clean multiplies go over the limit. With weights between 0 and 1e-6 at K = 64, N = 48, all 40 pairs were false alarms, up to 2.85 times the limit. At 3e-7 it was 7.33 times. At K = N = 1024 it starts at 3e-7. The same holds for tiny x, at smaller values. A test of ours found this, and we did not change the formula for it. Such weights are far smaller than those in normal models. The confirmation did not cover them.
+- **Tiny fp16 values.** When nearly all weights of a layer are below about 3e-6, fp16 has only a few steps left for them, and clean multiplies go over the limit. With weights between 0 and 1e-6 at K = 64, N = 48, all 40 pairs were false alarms, up to 2.85 times the limit. At 1e-7, K = 8 and N = 1024 it was 39 times. So a fp16 layer whose weights have a root mean square below 5e-6 keeps the standard limit. We chose 5e-6 from a sweep of 9 shapes and then tested it on other seeds with 7 shapes and 20 kinds of inputs. At 4e-6, 1 of 1,120 clean pairs would have gone over the tight limit (1.02). From 5.05e-6 to 8e-6 none of 3,360 did, and the largest was 0.70. If only 5% of the weights are of normal size, the root mean square is large, the layer keeps the tight limit, and its clean ratios stayed below 0.2 in all but one narrow case (N = 1, weights at 1e-7, 3.4 times the limit, when the few normal weights were missing). `refresh()` tests this again after each update, and warns if a layer changes its limit. The same failure exists for tiny x, at smaller values, and is not handled. The confirmation did not cover such values.
 
 ## Before this can be the default
 
-- Training without the slowdown described above.
+- Less slowdown when training small models.
 - Runs on more GPU models. a and b come from one GPU model and one kernel configuration. So does the explanation of the drift: tensor cores cut low bits toward zero, so losses on positive inputs add up.
 - Runs on more language models, and on models that are not language models.
 - A fix for offsets in both x and w.
