@@ -78,6 +78,7 @@ def main():
     ap.add_argument("--tf32", action="store_true")
     ap.add_argument("--reps", type=int, default=30)
     ap.add_argument("--cuda-graph", action="store_true", help="replay each forward pass from a CUDA graph")
+    ap.add_argument("--limit", choices=("standard", "tight"), default="standard")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = args.tf32
@@ -126,7 +127,8 @@ def main():
             mon.remove()
             mon = None
         if cfg is not None:
-            mon = ABFTMonitor(model, EventLog(), fused=True, check_store=cfg[1], tf32=args.tf32)
+            mon = ABFTMonitor(model, EventLog(), fused=True, check_store=cfg[1], tf32=args.tf32,
+                              **({"limit": args.limit} if args.limit != "standard" else {}))
             mon.kernel_check = cfg[0]
             mon.layer_tau = {k: 1e9 for k in mon._slots}  # never log; timing only
         run = make_runner()
@@ -138,7 +140,7 @@ def main():
     n_lin = sum(isinstance(m, torch.nn.Linear) for m in model.modules())
     base = rows[0][1]
     groups = ["matmul (cuBLAS)", "matmul (Triton)", "finalize", "other kernels", "GPU busy total"]
-    lines = [f"# Overhead profile: TinyGPT {args.size}, {args.dtype}{' TF32' if args.tf32 else ''}, "
+    lines = [f"# Overhead profile: TinyGPT {args.size}, {args.dtype}{' TF32' if args.tf32 else ''}, {args.limit} limit, "
              f"{torch.cuda.get_device_name()}, {n_lin} Linear layers, median of {args.reps}"
              f"{', CUDA graph replay' if args.cuda_graph else ''}", "",
              "| Run | Wall ms | vs plain | " + " | ".join(f"GPU {g} ms" for g in groups) + " | Host-bound ms (wall - GPU busy) |",
@@ -156,7 +158,7 @@ def main():
     text = "\n".join(lines)
     print(text)
     out = args.out or (f"results/profile_{args.dtype}{'_tf32' if args.tf32 else ''}_{args.size}"
-                       f"{'_graph' if args.cuda_graph else ''}.md")
+                       f"{'_graph' if args.cuda_graph else ''}{'_tight' if args.limit == 'tight' else ''}.md")
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w") as fh:
         fh.write(text)

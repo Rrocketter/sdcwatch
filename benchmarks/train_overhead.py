@@ -32,6 +32,7 @@ def main():
     ap.add_argument("--dtype", choices=list(DTYPES), default="bf16")
     ap.add_argument("--size", choices=list(SIZES), default="medium")
     ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--limit", choices=("standard", "tight"), default="standard")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     d, layers, heads, vocab, ctx, batch = SIZES[args.size]
@@ -44,7 +45,8 @@ def main():
     for label, mode in (("plain PyTorch", None), ("forward check", False), ("forward + backward check", True)):
         mon = None
         if mode is not None:
-            mon = ABFTMonitor(model, EventLog(), fused=True, check_backward=mode)
+            mon = ABFTMonitor(model, EventLog(), fused=True, check_backward=mode,
+                              **({"limit": args.limit} if args.limit != "standard" else {}))
             mon.layer_tau = {k: 1e9 for k in mon._slots}  # never log; timing only
 
         def step():
@@ -68,12 +70,12 @@ def main():
         if mon is not None:
             mon.remove()
     base = rows[0][1]
-    lines = [f"# Training step overhead: TinyGPT {args.size}, {args.dtype}, {torch.cuda.get_device_name()}, "
+    lines = [f"# Training step overhead: TinyGPT {args.size}, {args.dtype}, {args.limit} limit, {torch.cuda.get_device_name()}, "
              f"median of {args.reps}", "", "| Run | ms per step | vs plain |", "|---|---|---|"]
     lines += [f"| {label} | {ms:.2f} | {ms / base:.2f}x |" for label, ms in rows]
     text = "\n".join(lines) + "\n"
     print(text)
-    out = args.out or f"results/train_{args.dtype}_{args.size}.md"
+    out = args.out or f"results/train_{args.dtype}_{args.size}{'_tight' if args.limit == 'tight' else ''}.md"
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w") as fh:
         fh.write(text)
