@@ -47,7 +47,9 @@ CALIBRATION_MARGIN = 8.0    # limit = this x the clean checksum noise measured a
 MAX_THRESHOLD = 8.0         # never looser than this
 MIN_THRESHOLD = 1e-4        # if clean runs are exact, still allow fp32 noise
 SYNC_EVERY = 32             # runs between reads of the results from the GPU
-VERIFY_ROWS = 32            # warm-up: rows checked element by element against a CPU reference
+FULL_VERIFY_SIZE = 2048     # warm-up: up to this size, every output is checked against a CPU reference
+VERIFY_ROWS = 32            # warm-up: above it, only this many rows are, ranked by the sums of ...
+VERIFY_BLOCK = 64           # ... blocks of this many columns
 
 # Power-of-two scale for x and w in the "large" and "small" patterns, per dtype. Exact,
 # so the mantissas are the same as in the random inputs. Picked so the outputs stay in
@@ -477,8 +479,8 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
     return started
 
 
-def _verify_output(x: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> Optional[str]:
-    """Check a warm-up output against a float64 reference on the CPU. None if it is right.
+class _Reference:
+    """The right answer for x @ w.T, from the CPU in float64. Made once per case, used for every GPU.
 
     The limits are set from the warm-up, so the warm-up must not trust the GPU it is
     measuring. A fault that is already there at the start (a stuck bit, a bad unit)
@@ -486,40 +488,71 @@ def _verify_output(x: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> Optiona
     is what Yiheng Gao found on an H100: a sign-bit flip that was wrong on every run
     and still passed.
 
-    A full reference matmul costs as much on the CPU as the whole check, so this
-    checks the rows that matter. The calibrated noise is the worst row of the
-    checksum, so a fault that raises it moves that row's sum. Rows are ranked by how
-    far their sum is from the exact float64 sum, and the top VERIFY_ROWS rows are
-    checked element by element (every row at sizes up to VERIFY_ROWS).
+    Up to FULL_VERIFY_SIZE every output is checked. The full reference takes 0.1 to
+    0.3 s per case at size 2048. 0.3.1 to 0.3.5 checked only the 32 rows whose sums
+    were furthest from the exact sums. In bf16 the rounding of 2048 outputs can move
+    a row sum more than one wrong output does, so a bad row can look ordinary: Yiheng
+    Gao found a sign flip whose row ranked about 274th, and it passed.
 
-    The tolerance is a worst-case rounding bound, so a healthy GPU never fails it:
-    output rounding (eps of the output dtype) plus fp32 accumulation over K terms
-    (K x fp32 eps x sum |x||w|), with room for TF32 on fp32 inputs and a floor for
-    subnormal outputs. A sign flip of any output that is not tiny is far outside it.
+    Above FULL_VERIFY_SIZE a full reference adds up to a minute to a check of every
+    dtype and pattern on a machine with few CPU cores. There the sums are taken over
+    blocks of VERIFY_BLOCK columns, where rounding hides much less, and the VERIFY_ROWS
+    rows with the worst block are checked in full. This can still miss a wrong output
+    that is small next to the others in its block.
     """
-    xd, wd = x.detach().cpu().double(), w.detach().cpu().double()
-    yd = y.detach().cpu().double()
-    if not torch.isfinite(yd).all():
-        i, j = (~torch.isfinite(yd)).nonzero()[0].tolist()
-        return f"warm-up output [{i}, {j}] is {yd[i, j].item():g}, which is not finite"
-    rows = torch.arange(yd.shape[0])
-    if yd.shape[0] > VERIFY_ROWS:
-        exact_sums = xd @ wd.sum(0)
-        rows = (yd.sum(1) - exact_sums).abs().topk(VERIFY_ROWS).indices
-    ref = xd[rows] @ wd.t()
-    absprod = xd[rows].abs() @ wd.abs().t()
-    k = x.shape[1]
-    f32 = torch.finfo(torch.float32).eps
-    acc_rel = max(k * f32, 2.0 ** -10 if x.dtype == torch.float32 else 0.0)  # 2^-10: TF32, if a backend uses it
-    out = torch.finfo(y.dtype)
-    tol = out.eps * ref.abs() + acc_rel * absprod + 4 * out.tiny
-    bad = (yd[rows] - ref).abs() > tol
-    if not bad.any():
-        return None
-    r, j = bad.nonzero()[0].tolist()
-    i = int(rows[r])
-    return (f"wrong result in the warm-up: output [{i}, {j}] is {yd[i, j].item():.6g}, "
-            f"expected {ref[r, j].item():.6g} (CPU float64 reference)")
+
+    def __init__(self, x: torch.Tensor, w: torch.Tensor) -> None:
+        self.x, self.w = x.detach().cpu().double(), w.detach().cpu().double()
+        self.dtype = x.dtype
+        self.full = self.block_sums = None
+        if x.shape[0] <= FULL_VERIFY_SIZE:
+            self.full = self._expected(self.x)
+        else:
+            self.block_sums = self.x @ torch.stack([b.sum(0) for b in self.w.split(VERIFY_BLOCK)]).t()
+
+    def _expected(self, x: torch.Tensor) -> tuple:
+        """(ref, tol) for these rows of x.
+
+        The tolerance is a worst-case rounding bound, so a healthy GPU never fails it:
+        output rounding (eps of the output dtype) plus fp32 accumulation over K terms
+        (K x fp32 eps x sum |x||w|), with room for TF32 on fp32 inputs and a floor for
+        subnormal outputs. A sign flip of any output that is not tiny is far outside it.
+        """
+        ref = x @ self.w.t()
+        f32 = torch.finfo(torch.float32).eps
+        # 2^-10: TF32, if a backend uses it
+        acc_rel = max(x.shape[1] * f32, 2.0 ** -10 if self.dtype == torch.float32 else 0.0)
+        out = torch.finfo(self.dtype)
+        tol = (x.abs() @ self.w.abs().t()).mul_(acc_rel)
+        tol.add_(ref.abs(), alpha=out.eps).add_(4 * out.tiny)
+        return ref, tol
+
+    def verify(self, y: torch.Tensor) -> Optional[str]:
+        """None if the output y is right, else what is wrong with it."""
+        yd = y.detach().cpu().double()
+        if not torch.isfinite(yd).all():
+            i, j = (~torch.isfinite(yd)).nonzero()[0].tolist()
+            return f"warm-up output [{i}, {j}] is {yd[i, j].item():g}, which is not finite"
+        rows = None
+        if self.full is not None:
+            ref, tol = self.full
+        else:
+            sums = torch.stack([b.sum(1) for b in yd.split(VERIFY_BLOCK, dim=1)], dim=1)
+            rows = (sums - self.block_sums).abs().amax(1).topk(VERIFY_ROWS).indices
+            ref, tol = self._expected(self.x[rows])
+            yd = yd[rows]
+        bad = (yd - ref).abs() > tol
+        if not bad.any():
+            return None
+        r, j = bad.nonzero()[0].tolist()
+        i = r if rows is None else int(rows[r])
+        return (f"wrong result in the warm-up: output [{i}, {j}] is {yd[r, j].item():.6g}, "
+                f"expected {ref[r, j].item():.6g} (CPU float64 reference)")
+
+
+def _verify_output(x: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> Optional[str]:
+    """Check one output against the CPU reference. None if it is right (see _Reference)."""
+    return _Reference(x, w).verify(y)
 
 
 def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tuple:
@@ -529,43 +562,49 @@ def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tupl
     1. The first call on each GPU compiles the Triton kernel. Doing that from
        several threads at once can race in Triton's compile cache, so it happens
        here, in order, on the main thread, and outside the time budget.
-    2. It checks each output against a CPU reference (_verify_output), so a GPU
+    2. It checks each output against a CPU reference (_Reference), so a GPU
        that is wrong from the start fails here instead of setting its own limit.
     3. It measures the clean checksum noise. The kernel config is fixed, so a
        healthy GPU gives the exact same ratio for a case on every run, and the
        noise measured here is the noise for the whole check.
+
+    Every device runs a case before the next case starts, so only one reference is
+    in memory at a time.
 
     Returns (errors, noise, wrong): devices that failed with an exception, for each
     device the worst clean ratio of each pattern group, and devices whose warm-up
     output was wrong, with the reason. A wrong device is left out of noise.
     """
     errors: Dict[int, str] = {}
-    noise: Dict[int, Dict[str, float]] = {}
-    wrong: Dict[int, str] = {}
-    for d in devs:
-        # torch.cuda.device() puts the caller's current device back afterwards. Triton
-        # launches on the current device, so leaving it on the last GPU broke later
-        # kernel calls on cuda:0 from the same thread.
-        on_device = torch.cuda.device(d.torch_device) if d.torch_device.type == "cuda" else contextlib.nullcontext()
-        try:
-            with on_device:
-                worst: Dict[str, float] = {}
-                problems = []
-                for case in cases:
+    noise: Dict[int, Dict[str, float]] = {d.index: {} for d in devs}
+    wrong: Dict[int, List[str]] = {}
+    for case in cases:
+        reference: Optional[_Reference] = None
+        for d in devs:
+            if d.index in errors:
+                continue
+            # torch.cuda.device() puts the caller's current device back afterwards. Triton
+            # launches on the current device, so leaving it on the last GPU broke later
+            # kernel calls on cuda:0 from the same thread.
+            on_device = torch.cuda.device(d.torch_device) if d.torch_device.type == "cuda" else contextlib.nullcontext()
+            try:
+                with on_device:
                     xd, wd = case.x.to(d.torch_device), case.w.to(d.torch_device)
                     y, ratio = backend.checked_matmul(xd, wd, backend.prepare(wd))
+                    backend.synchronize(d.torch_device)
+                    worst = noise[d.index]
                     prev = worst.get(case.group, 0.0)
                     worst[case.group] = max(prev, ratio) if ratio == ratio else float("inf")
-                    why = _verify_output(case.x, case.w, y)
+                    if reference is None:
+                        reference = _Reference(case.x, case.w)
+                    why = reference.verify(y)
                     if why is not None:
-                        problems.append(f"pattern {case.label}: {why}")
-                backend.synchronize(d.torch_device)
-            if problems:
-                wrong[d.index] = problems
-            else:
-                noise[d.index] = worst
-        except Exception as e:
-            errors[d.index] = f"{type(e).__name__}: {e}"
+                        wrong.setdefault(d.index, []).append(f"pattern {case.label}: {why}")
+            except Exception as e:
+                errors[d.index] = f"{type(e).__name__}: {e}"
+    for i in errors:
+        wrong.pop(i, None)
+    noise = {i: n for i, n in noise.items() if i not in errors and i not in wrong}
     return errors, noise, wrong
 
 

@@ -228,6 +228,90 @@ def test_reference_check_catches_a_sign_flip_and_names_the_output():
     assert why is not None and "[300, 17]" in why
 
 
+def _yiheng_case():
+    """The fault Yiheng Gao found on an H100 that 0.3.5 still passed: bf16, size 2048,
+    random case #3, the sign of output (1389, 2038) flipped (+0.992 becomes -0.992).
+    The row ranks about 274th by row-sum error, so checking the 32 worst rows missed it."""
+    from sdcwatch.healthcheck import make_cases
+    case = make_cases(2048, ["bf16"], ["random"])[3]
+    y = (case.x.double() @ case.w.double().t()).to(torch.bfloat16)
+    assert y[1389, 2038].item() == 0.9921875
+    return case, y
+
+
+def test_reference_check_finds_a_flip_in_a_row_with_an_ordinary_row_sum():
+    from sdcwatch.healthcheck import _verify_output
+    case, y = _yiheng_case()
+    assert _verify_output(case.x, case.w, y) is None
+    y[1389, 2038] = -y[1389, 2038]
+    why = _verify_output(case.x, case.w, y)
+    assert why is not None and "[1389, 2038]" in why and "-0.992188" in why
+
+
+def test_warmup_fails_a_gpu_with_a_flip_in_an_ordinary_row():
+    """The same fault through the warm-up: the GPU is marked wrong and sets no noise,
+    and the healthy GPU next to it is not affected."""
+    from sdcwatch.backends import DeviceInfo
+    from sdcwatch.healthcheck import _warmup
+    case, y = _yiheng_case()
+    flipped = y.clone()
+    flipped[1389, 2038] = -flipped[1389, 2038]
+
+    class Fixed(TorchBackend):
+        outputs = iter([y, flipped])
+
+        def checked_matmul(self, x, w, state, fault=None):
+            return next(self.outputs), 0.001
+
+    devs = [DeviceInfo(i, f"CPU {i}", torch.device("cpu")) for i in range(2)]
+    errors, noise, wrong = _warmup(Fixed("cpu"), devs, [case])
+    assert not errors and set(noise) == {0} and set(wrong) == {1}
+    assert "bf16/random#3" in wrong[1][0] and "[1389, 2038]" in wrong[1][0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or ta.INTERPRET or not ta.HAVE_TRITON, reason="needs a GPU")
+def test_a_sign_flip_in_the_kernel_from_the_start_fails_the_check(monkeypatch):
+    """The same fault in the real kernel, on every run, through the whole check."""
+    import sdcwatch.healthcheck as hc
+    x3 = hc.pattern_inputs("random", 2048, "bf16")[3][0]
+
+    class Stuck(TritonBackend):
+        def _fault(self, x):
+            return InjectedFault(1389, 2038, 31) if torch.equal(x.cpu(), x3) else None
+
+        def checked_matmul(self, x, w, state, fault=None):
+            return super().checked_matmul(x, w, state, fault or self._fault(x))
+
+        def checked_matmul_into(self, x, w, state, res, slot, fault=None):
+            return super().checked_matmul_into(x, w, state, res, slot, fault or self._fault(x))
+
+    monkeypatch.setattr(hc, "get_backend", lambda name, device_type=None: Stuck())
+    rep = run_check(seconds=0.5, size=2048, dtype="bf16", devices=[0], workers="thread")
+    d = rep.devices[0]
+    assert d.status == "fail", format_report(rep)
+    assert any("bf16/random#3" in r and "[1389, 2038]" in r for r in d.reasons), d.reasons
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp16", "fp32"])
+def test_reference_check_above_the_full_size_ranks_rows_by_blocks(monkeypatch, dtype):
+    """Above FULL_VERIFY_SIZE only 32 rows are checked. Ranked by 64-column blocks, they
+    include a row with one wrong output of ordinary size, and a clean output passes."""
+    import sdcwatch.healthcheck as hc
+    monkeypatch.setattr(hc, "FULL_VERIFY_SIZE", 512)
+    x, w = hc.pattern_inputs("random", 1000, dtype)[3]  # 1000: the last block is narrower
+    ref = hc._Reference(x, w)
+    assert ref.full is None
+    y = (x.double() @ w.double().t()).to(x.dtype)
+    assert ref.verify(y) is None
+    for row, start in ((0, 0), (777, 300), (999, 960)):
+        v = y[row, start:start + 40].double().abs()
+        col = start + int((v - 8.0).abs().argmin())  # half of the typical size of 16
+        bad = y.clone()
+        bad[row, col] = -bad[row, col]
+        why = ref.verify(bad)
+        assert why is not None and f"[{row}, {col}]" in why
+
+
 def test_calibrated_limit_is_tighter_than_64x():
     from sdcwatch.healthcheck import CALIBRATION_MARGIN
     rep = run_check(seconds=0.2, size=256, dtype="bf16", backend="torch", device_type="cpu")
