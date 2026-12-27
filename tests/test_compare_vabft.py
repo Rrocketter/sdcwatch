@@ -62,6 +62,23 @@ def test_one_extreme_value_inflates_the_limit_less_than_v_abft():
     assert new < old
 
 
+def test_new_rules_refuse_the_final_seeds(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["compare_vabft.py", "--new-rules"])
+    with pytest.raises(SystemExit):
+        cv.main()
+    assert "--final-test" in capsys.readouterr().err
+
+
+def test_new_scores_flag_bad_values():
+    coef = {"full": (1.0, 1.0), "block": (1.0, 1.0)}
+    one, zero = torch.ones(3), torch.zeros(3)
+    e = torch.tensor([0.0, float("nan"), float("inf")])
+    s = cv.new_scores(e, e[:, None], (one, one, one[:, None], one[:, None]), coef)
+    assert s["full"].tolist() == s["block"][:, 0].tolist() == [0.0, float("inf"), float("inf")]
+    s = cv.new_scores(zero, zero[:, None], (zero, zero, zero[:, None], zero[:, None]), coef)  # zero rows
+    assert s["full"].tolist() == [0.0] * 3 and float(s["block"].max()) == 0.0
+
+
 # The triton path on a real GPU. The CPU interpreter does not show real tile shapes, fused math or races.
 gpu = pytest.mark.skipif(not torch.cuda.is_available() or not cv.ta.available(torch.device("cuda")),
                          reason="needs Triton and a GPU")

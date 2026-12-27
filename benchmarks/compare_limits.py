@@ -46,16 +46,18 @@ def main():
     ap.add_argument("--dir", default="results/dev")
     ap.add_argument("--positive", nargs="+", default=POSITIVE)
     ap.add_argument("--zero", nargs="+", default=ZERO)
-    ap.add_argument("--margins", type=float, nargs="+", default=[1.25, 1.5, 2, 3])
+    ap.add_argument("--margins", type=float, nargs="+", default=[1.5, 2, 3])
+    ap.add_argument("--split", nargs="+", default=["1.25:3", "1.5:3", "1.5:4", "2:4", "2.5:4"],
+                    help="separate margins DRIFT:RANDOM for formula B")
     a = ap.parse_args()
     rec = {n: torch.load(f"{a.dir}/{a.dtype}_{i}.pt") for i, n in enumerate(NAMES)
            if os.path.exists(f"{a.dir}/{a.dtype}_{i}.pt")}
     dists = [d for d in cv.DISTS if d in rec]
     print(f"{a.dtype}: calibrated on {a.positive} and {a.zero}")
-    print(f"{'':34}" + "".join(f"{d[:16]:>18}" for d in dists))
+    print(f"{'':34}" + "".join(f"{d[:16]:>20}" for d in dists))
 
     def line(name, f):
-        print(f"{name:<34}" + "".join(f"{f(d):>18}" for d in dists), flush=True)
+        print(f"{name:<34}" + "".join(f"{f(d):>20}" for d in dists), flush=True)
 
     def shares(caught, false):
         return f"{100 * caught.double().mean():.1f}% {int(false.sum())}/{len(false)}"
@@ -86,6 +88,19 @@ def main():
         line("  largest clean / calibration", lambda d: f"{float(clean[d].max()):.2f}")  # noqa: B023
         for m in a.margins:
             line(f"  frozen, margin {m:g}", lambda d: shares(~(fault[d] <= m), ~(clean[d] <= m)))  # noqa: B023
+        for m in (2, 3):  # the same split between the terms, scaled to the 4 clean pairs it then judges
+            def same(d):
+                lim = m * clean[d].view(-1, cv.GROUP).amax(1)  # noqa: B023
+                return shares(~(fault[d] <= lim[rec[d]["faults"]["pair"] // cv.GROUP]),  # noqa: B023
+                              ~(clean[d] <= lim.repeat_interleave(cv.GROUP)))  # noqa: B023
+            line(f"  same input, margin {m}", same)
+        for sp in a.split if kind.startswith("B") else ():
+            ma, mb = map(float, sp.split(":"))
+            both = (ma * coef[0], mb * coef[1])
+            cl = {d: score(rec[d]["clean"], kind, both).flatten(1).amax(1) for d in dists}
+            fl = {d: score(rec[d]["faults"], kind, both).reshape(len(fault[d]), -1).amax(1) for d in dists}
+            line(f"  frozen, drift x{ma:g} random x{mb:g}",
+                 lambda d: shares(~(fl[d] <= 1), ~(cl[d] <= 1)) + f" {float(cl[d].max()):.2f}")  # noqa: B023
 
 
 if __name__ == "__main__":
