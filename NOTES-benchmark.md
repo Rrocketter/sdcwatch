@@ -8,7 +8,7 @@ V-ABFT here is our own implementation of Algorithm 1 in [arXiv:2602.08043](https
 
 ## Setup
 
-- Machine: blpc1, 2026-12-26, NVIDIA RTX A4000, driver 595.58.03. One GPU per run (GPUs 0, 1 and 3), all three runs at the same time.
+- Machine: a shared lab server, 2026-12-26, NVIDIA RTX A4000, driver 595.58.03. One GPU per run (GPUs 0, 1 and 3), all three runs at the same time.
 - Software: Python 3.11, torch 2.15.0+cu132, Triton 3.9.0, sdcwatch 0.3.5.
 - Commit: `b79e34ea1d860b9fb2295b24633ed5492cd97154`, with no local changes.
 - Host settings: `OMP_NUM_THREADS=4`, lowest CPU priority, because the host was busy with other jobs.
