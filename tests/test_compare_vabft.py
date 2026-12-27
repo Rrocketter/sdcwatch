@@ -79,6 +79,21 @@ def test_new_scores_flag_bad_values():
             assert s[f].flatten().tolist() == [0.0, float("inf"), float("inf")]
 
 
+def test_full_row_rule_matches_the_notes():
+    e, d, q = torch.tensor([2.0, float("nan"), 0.0]), torch.tensor([1e5, 1.0, 0.0]), torch.tensor([1e4, 1.0, 0.0])
+    a, b = 2e-7 + 1.4e-5, 6e-7 + 9.5e-6  # bf16 at K = 2048
+    s = cv.full_row_score(e, (d, q), torch.bfloat16, 2048).tolist()
+    assert s[0] == pytest.approx(2.0 / (1.5 * a * 1e5 + 3 * b * 1e4), rel=1e-5)
+    assert s[1:] == [float("inf"), 0.0]
+
+
+@pytest.mark.parametrize("flags", [["--full-row"], ["--full-row", "--fresh-seeds", "--dev-seeds"]])
+def test_full_row_rule_needs_one_named_seed_set(monkeypatch, flags):
+    monkeypatch.setattr("sys.argv", ["compare_vabft.py", *flags])
+    with pytest.raises(SystemExit):
+        cv.main()
+
+
 def test_form_c_terms_match_the_formula():
     x, w = cv.make_pair("heavy tail (t3)", 512, torch.float32, 6, torch.device("cpu"))
     t = cv.Case(x, w, "torch").terms()

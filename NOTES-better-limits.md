@@ -180,3 +180,37 @@ Work outside the forward kernel:
 - The final test covers size 2048 only. Sizes 1024 and 4096 and shapes with K different from N were checked with development seeds.
 - The calibration inputs |N(0,1)| and N(1e-6,1) are also two of the six test types, with other seeds.
 - Constant rows and extreme positive values can still give false alarms, as shown above.
+
+# Phase 2: the full row
+
+The first final test chose the 256-column form. It passed, but we estimated that it would be too slow in bf16. So sdcwatch will use the full-row form instead. We chose the full row after we had seen the first final test. That test therefore does not count as evidence for the full row, and this section confirms it on new seeds.
+
+## The full-row limit, written before the test on new seeds
+
+For y = x w^T with K inputs and N outputs, for each row of x:
+
+```
+E     = (row sum of the fp32 accumulator) - x . c      c  = sum of w over the outputs, one value per input
+limit = 1.5 a |x . c| + 3 b sqrt(x^2 . c2)             c2 = sum of w^2 over the outputs, one value per input
+alarm if |E| > limit, or if E is not finite
+```
+
+| dtype | a | b |
+|---|---|---|
+| bf16 | 2e-7 + 1.4e-5 (K / 2048)^1.3 | 6e-7 + 9.5e-6 (K / 2048)^1.1 |
+| fp16 | 2e-7 + 1.27e-8 K | 8e-7 + 6.6e-9 K |
+| fp32 | 2.4e-7 | 5e-7 + 6.8e-8 sqrt(K) |
+
+a and b are fixed numbers for each K and dtype. Nothing is calibrated in this test. We fitted them to `benchmarks/fit_coefficients.py` with development seeds, for K from 32 to 8192. N had almost no effect.
+
+The drift margin is 1.5. In the first final test the full row used 2. Development runs at size 4096 showed that 2 loses 3.1 points on |N(0,1)| in fp16, so we changed it before this test.
+
+## The rules of the test
+
+- New seeds, 300,000,000 and up (`--fresh-seeds`). No earlier run used them.
+- bf16, fp16 and fp32 at sizes 1024, 2048 and 4096. 256 clean pairs and 2,000 faults for each of the six input types. That is 13,824 clean pairs in total.
+- SmolLM2-360M in the same three dtypes, on layers 5, 13, 21 and 29, with test windows 100 to 147. No earlier run used these layers or this text.
+- It is compared with the current limit ("sdcwatch, same input") and with V-ABFT, full row and 256 columns.
+- We stop if there is any false alarm, or if the full row catches over 1 point less than the current limit on any input type, in any dtype and at any size.
+- On N(1,1) and |N(0,1)| it should catch more than the current limit. If the 95% interval of the difference includes zero, we report "no clear change" and not a win. The interval is Newcombe's, which treats the two rates as independent.
+- The test runs once. Each input type runs as its own process, with the same seeds as one long run.

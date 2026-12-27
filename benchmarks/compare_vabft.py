@@ -27,6 +27,10 @@ New rules (--new-rules), candidates for sdcwatch. limit = Ma a (drift term) + Mb
   set once and then used on everything. Ma and Mb are the margins in NEW_MARGINS.
   "same input" uses the same split, scaled to 3x the noise of the inputs it then checks.
 
+Full-row rule (--full-row), the form that sdcwatch is meant to use: "new C full" with coefficients
+that come from a formula in K and the dtype (full_row_coefficients), so nothing is calibrated.
+--fresh-seeds uses seeds that were first used to confirm this rule. They are drawn on the device.
+
 e_max for V-ABFT is calibrated as in section 3.6 of the paper: positive |N(1,1)| inputs,
 the largest |E| / |checksum| over all rows, plus 20%. Calibration, clean and fault runs
 use different seeds.
@@ -77,8 +81,11 @@ PAPER_RULE = "V-ABFT, paper e_max"  # extra rule, fp32 only
 FORMS = ["B 256", "B full", "C 256", "C full"]
 NEW_RULES = [f"new {f}" for f in FORMS] + [f"new {f}, same input" for f in FORMS]
 NEW_MARGINS = {"B 256": (2.0, 6.0), "B full": (1.5, 3.0), "C 256": (2.0, 4.0), "C full": (2.0, 3.0)}  # (Ma, Mb)
+FULL_MARGINS = (1.5, 3.0)  # (Ma, Mb) of the full-row rule
 NEW_SAME = 3.0        # margin of the same-input form
 NEW_CALIBRATION = 32  # pairs of each kind
+FULL_RULE = "new limit, full row"
+FRESH_SEEDS = 300_000_000  # added to every seed by --fresh-seeds
 DEV_SEEDS = 80_000_000  # added to every seed by --dev-seeds, so nothing overlaps with the final test
 BITS = [("sign", range(31, 32)), ("exponent", range(23, 31)),
         ("mantissa, high 7", range(16, 23)), ("mantissa, low 16", range(16))]
@@ -105,8 +112,12 @@ DISTS = {  # the first four are the paper's; the last two are extra stress cases
 
 
 def make_pair(dist, size, dt, seed, dev):
-    g = torch.Generator().manual_seed(seed)
     fn = (lambda s, g: (torch.randn(s, generator=g) + 1).abs()) if dist == "emax" else DISTS[dist]
+    if seed >= FRESH_SEEDS:  # much faster on a GPU; the older seeds keep their CPU values
+        g = torch.Generator(dev).manual_seed(seed)
+        with torch.device(dev):
+            return fn((size, size), g).to(dt), fn((size, size), g).to(dt)
+    g = torch.Generator().manual_seed(seed)
     return fn((size, size), g).to(dt).to(dev), fn((size, size), g).to(dt).to(dev)
 
 
@@ -226,6 +237,22 @@ def limit(margin, noise):
     return min(MAX_THRESHOLD, max(MIN_THRESHOLD, margin * noise))
 
 
+def full_row_coefficients(dt, k):
+    """(a, b) without the margins, fitted to benchmarks/fit_coefficients.py for K from 32 to 8192."""
+    if dt == torch.bfloat16:
+        return 2e-7 + 1.4e-5 * (k / 2048) ** 1.3, 6e-7 + 9.5e-6 * (k / 2048) ** 1.1
+    if dt == torch.float16:
+        return 2e-7 + 1.27e-8 * k, 8e-7 + 6.6e-9 * k
+    return 2.4e-7, 5e-7 + 6.8e-8 * math.sqrt(k)
+
+
+def full_row_score(e, terms, dt, k):
+    """|difference| / limit per row for the full-row rule. terms is Case.terms()["C full"]."""
+    (a, b), (ma, mb) = full_row_coefficients(dt, k), FULL_MARGINS
+    q = e / (ma * a * terms[0] + mb * b * terms[1] + 1e-30)
+    return torch.where(torch.isfinite(q), q, torch.full_like(q, float("inf")))
+
+
 def coefficients(positive, zero):
     """{form: (a, b)} without the margins, from positive cases and from cases that average to zero."""
     out = {f: [0.0, 0.0] for f in FORMS}
@@ -266,7 +293,8 @@ def run_size(size, a, dt, dev):
     t0 = time.time()
     rules = RULES + [PAPER_RULE] if dt == torch.float32 else RULES
     rules = rules + NEW_RULES if a.new_rules else rules
-    off = DEV_SEEDS if a.dev_seeds else 0
+    rules = rules + [FULL_RULE] if a.full_row else rules
+    off = FRESH_SEEDS if a.fresh_seeds else DEV_SEEDS if a.dev_seeds else 0
     # --- calibration: e_max for V-ABFT, one frozen limit for sdcwatch
     em = em_b = 0.0
     for s in range(a.emax_pairs):
@@ -292,6 +320,7 @@ def run_size(size, a, dt, dev):
     for dist in a.dists:
         di = list(DISTS).index(dist)  # not the position in --dists, so a part of the run uses the same seeds
         largest = dict.fromkeys(FORMS, 0.0)
+        full_largest = 0.0
         rng = random.Random(off + 7000 + di)
         fa = {r: 0 for r in rules}
         hits = {r: {b: 0 for b, _ in BITS} for r in rules}
@@ -312,7 +341,12 @@ def run_size(size, a, dt, dev):
                 for k in FORMS:
                     largest[k] = max(largest[k], same[k] / NEW_SAME)
 
-            def judge(ratio, e, eb, tf, tb, t):
+            if a.full_row:
+                full = [c.terms()["C full"] for c in group]
+                full_largest = max(full_largest, *(float(full_row_score(e, t, dt, size).max())
+                                                   for (_, e, _), t in zip(clean, full)))
+
+            def judge(ratio, e, eb, tf, tb, t, u):
                 bad = not bool(torch.isfinite(e).all())
                 worst = float("inf") if bad else float(ratio.max())
                 v = {RULES[0]: not worst <= lim_same, RULES[1]: not worst <= lim_fro,  # noqa: B023
@@ -321,6 +355,8 @@ def run_size(size, a, dt, dev):
                      RULES[4]: bad or bool((eb > em_b * tb).any())}
                 if PAPER_RULE in rules:
                     v[PAPER_RULE] = bad or bool((e > paper_e_max(size) * tf).any())
+                if a.full_row:
+                    v[FULL_RULE] = not float(full_row_score(e, u, dt, size).max()) <= 1
                 if a.new_rules:
                     s = {k: float(q.max()) for k, q in new_scores(e, eb, t, coef).items()}
                     v.update(zip(NEW_RULES, [not s[k] <= 1 for k in FORMS] + [not s[k] <= same[k] for k in FORMS]))  # noqa: B023
@@ -329,7 +365,8 @@ def run_size(size, a, dt, dev):
             for j, (c, d) in enumerate(zip(group, clean)):
                 tf, tb = c.bounds()
                 t = terms[j] if a.new_rules else None
-                for r, v in judge(*d, tf, tb, t).items():
+                u = full[j] if a.full_row else None
+                for r, v in judge(*d, tf, tb, t, u).items():
                     fa[r] += v
                 if g0 >= fault_pairs:
                     continue
@@ -341,7 +378,8 @@ def run_size(size, a, dt, dev):
                         continue
                     name = next(b for b, r in BITS if bit in r)
                     vis[name] += 1
-                    for r, v in judge(*c.diffs(part, row), tf[row], tb[row], t and {k: (q[0][row], q[1][row]) for k, q in t.items()}).items():
+                    for r, v in judge(*c.diffs(part, row), tf[row], tb[row], t and {k: (q[0][row], q[1][row]) for k, q in t.items()},
+                                      u and (u[0][row], u[1][row])).items():
                         hits[r][name] += v
         nv = sum(vis.values())
         res = {"clean_pairs": pairs, "flips": flips, "visible": nv, "visible_by_bits": vis, "rules": {}}
@@ -354,6 +392,9 @@ def run_size(size, a, dt, dev):
         if a.new_rules:
             res["new_largest_clean"] = largest  # 1 would be an alarm
             print("    largest clean difference / limit: " + ", ".join(f"{k} {v:.2f}" for k, v in largest.items()))
+        if a.full_row:
+            res["full_row_largest_clean"] = full_largest
+            print(f"    largest clean difference / limit, {FULL_RULE}: {full_largest:.2f}")
         out["dists"][dist] = res
     out["seconds"] = round(time.time() - t0, 1)
     return out
@@ -391,11 +432,15 @@ def main():
     ap.add_argument("--fault-pairs", type=int, default=16, help="pairs the faults are spread over")
     ap.add_argument("--emax-pairs", type=int, default=100, help="each pair gives one trial per row")
     ap.add_argument("--new-rules", action="store_true", help="also judge with the candidate sdcwatch limit")
+    ap.add_argument("--full-row", action="store_true", help="also judge with the full-row limit")
+    ap.add_argument("--fresh-seeds", action="store_true", help="use the seeds that confirm the full-row limit")
     ap.add_argument("--dev-seeds", action="store_true", help="use development seeds, not the final ones")
     ap.add_argument("--final-test", action="store_true", help="allow the new rules on the final seeds (one time)")
     ap.add_argument("--out", help="write OUT.json and OUT.md")
     a = ap.parse_args()
-    if a.new_rules and not (a.dev_seeds or a.final_test):
+    if a.dev_seeds and a.fresh_seeds:
+        ap.error("choose one of --dev-seeds and --fresh-seeds")
+    if (a.new_rules or a.full_row) and not (a.dev_seeds or a.final_test or a.fresh_seeds):
         ap.error("the new rules may see the final seeds only once: use --dev-seeds, or --final-test for the final run")
     dev = torch.device(a.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     if a.backend == "auto":
@@ -407,7 +452,7 @@ def main():
     print(f"{name}, backend {a.backend}, {a.dtype}")
     rep = {"device": name, "backend": a.backend, "dtype": a.dtype, "sdcwatch": sdcwatch.__version__,
            "torch": torch.__version__, "c_sigma": C_SIGMA, "e_max_safety": SAFETY, "emax_pairs": a.emax_pairs,
-           "dev_seeds": a.dev_seeds,
+           "dev_seeds": a.dev_seeds, "fresh_seeds": a.fresh_seeds,
            "sizes": []}
     with torch.no_grad():
         for size in a.sizes:

@@ -28,7 +28,7 @@ from record_runs import pair
 SEED = 90_000_000
 MODULES = ("self_attn.q_proj", "self_attn.o_proj", "mlp.up_proj", "mlp.down_proj")
 OLD = ["sdcwatch, same input", "sdcwatch, frozen synthetic", "V-ABFT, 256, synthetic"]
-RULES = OLD + [f"new {f}, synthetic" for f in cv.FORMS] + [f"new {f}, text" for f in cv.FORMS]
+RULES = OLD + ["V-ABFT, full, synthetic", cv.FULL_RULE] + [f"new {f}, synthetic" for f in cv.FORMS] + [f"new {f}, text" for f in cv.FORMS]
 
 
 def windows(tok, path, first, n, length):
@@ -41,15 +41,18 @@ def windows(tok, path, first, n, length):
 
 
 def synthetic(m, k, n, dt, dev):
-    """Limits set on random inputs of this shape: (new coefficients, V-ABFT e_max per block, frozen limit)."""
+    """Limits set on random inputs of this shape: (new coefficients, V-ABFT e_max per block and full row, frozen limit)."""
     def cases(name, count):
         for s in range(count):
             yield cv.Case(*pair(name, m, k, n, dt, SEED + 1000 * k + n + 100_000 * len(name) + s, dev), "triton")
 
-    em = max(float((c.diffs(c.part)[2] / c.exp_b.abs()).max()) for c in cases("emax", 32))
+    em = [0.0, 0.0]  # V-ABFT: per block, full row
+    for c in cases("emax", 32):
+        _, e, eb = c.diffs(c.part)
+        em = [max(em[0], float((eb / c.exp_b.abs()).max())), max(em[1], float((e / c.exp.abs()).max()))]
     fro = max(float(c.diffs(c.part)[0].max()) for c in cases("N(1e-6,1)", cv.GROUP))
     coef = cv.coefficients(cases("|N(0,1)|", 16), cases("N(1e-6,1)", 16))
-    return coef, em * cv.SAFETY, cv.limit(cv.CALIBRATION_MARGIN, fro)
+    return coef, [v * cv.SAFETY for v in em], cv.limit(cv.CALIBRATION_MARGIN, fro)
 
 
 def main():
@@ -95,13 +98,15 @@ def main():
         for wi, ids in enumerate(text["test"]):
             for name, c in cases(ids):
                 coef, em, fro = syn[c.m, c.k, c.n]
-                terms, tb = c.terms(), c.bounds()[1]
+                terms, (tf, tb) = c.terms(), c.bounds()
 
                 def measure(part, row=slice(None)):
                     ratio, e, eb = c.diffs(part, row)  # noqa: B023
                     hit = {f: (t[0][row], t[1][row]) for f, t in terms.items()}  # noqa: B023
                     new = [float(q.max()) for q in cv.new_scores(e, eb, hit, coef).values()]  # noqa: B023
-                    return [float(ratio.max()), float(ratio.max()) / fro, float((eb / (em * tb[row])).max()),  # noqa: B023
+                    return [float(ratio.max()), float(ratio.max()) / fro, float((eb / (em[0] * tb[row])).max()),  # noqa: B023
+                            float((e / (em[1] * tf[row])).max()),  # noqa: B023
+                            float(cv.full_row_score(e, hit["C full"], dt, c.k).max()),  # noqa: B023
                             *new, *(v / (cv.NEW_SAME * scale[name, f]) for f, v in zip(terms, new))]  # noqa: B023
 
                 rec = {"clean": measure(c.part), "faults": []}
