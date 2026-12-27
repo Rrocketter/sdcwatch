@@ -26,7 +26,9 @@ import compare_vabft as cv
 from record_runs import pair
 
 SEED = 90_000_000
-MODULES = ("self_attn.q_proj", "self_attn.o_proj", "mlp.up_proj", "mlp.down_proj")
+MODULES = {  # by model type: where the layers are, and four Linear layers of each
+    "llama": ("model.layers", ("self_attn.q_proj", "self_attn.o_proj", "mlp.up_proj", "mlp.down_proj")),
+    "gpt_neox": ("gpt_neox.layers", ("attention.query_key_value", "attention.dense", "mlp.dense_h_to_4h", "mlp.dense_4h_to_h"))}
 OLD = ["sdcwatch, same input", "sdcwatch, frozen synthetic", "V-ABFT, 256, synthetic"]
 RULES = OLD + ["V-ABFT, full, synthetic", cv.FULL_RULE] + [f"new {f}, synthetic" for f in cv.FORMS] + [f"new {f}, text" for f in cv.FORMS]
 
@@ -72,7 +74,8 @@ def main():
     dev, dt = torch.device("cuda"), cv.DTYPES[a.dtype]
     tok = AutoTokenizer.from_pretrained(a.model)
     model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(dev).eval()
-    mods = {f"{i}.{m}": model.get_submodule(f"model.layers.{i}.{m}") for i in a.layers for m in MODULES}
+    where, names = MODULES[model.config.model_type]
+    mods = {f"{i}.{m}": model.get_submodule(f"{where}.{i}.{m}") for i in a.layers for m in names}
     seen = {}
     for name, mod in mods.items():
         mod.register_forward_pre_hook(lambda _, args, name=name: seen.__setitem__(name, args[0].detach()[0]))
@@ -80,7 +83,7 @@ def main():
             for s, n in (("validation", a.calibration), ("test", a.test))}
 
     def cases(ids):
-        model.model(ids[None].to(dev))
+        model.base_model(ids[None].to(dev))
         for name, mod in mods.items():
             yield name, cv.Case(seen[name].to(dt).contiguous(), mod.weight.detach().to(dt), "triton")
 
@@ -130,7 +133,7 @@ def main():
                     r[q]["caught"] += sum(not f[i] <= lim for f in x["faults"])
         out["layers"][name] = {"windows": len(recs), "visible": sum(len(x["faults"]) for x in recs), "rules": r}
     print(f"{a.dtype}: caught / false alarms / largest clean difference over its limit")
-    groups = {"all": list(rows)} | {m: [n for n in rows if n.endswith(m)] for m in MODULES}
+    groups = {"all": list(rows)} | {m: [n for n in rows if n.endswith(m)] for m in names}
     for label, names in groups.items():
         ls = [out["layers"][n] for n in names]
         nv, nw = sum(v["visible"] for v in ls), sum(v["windows"] for v in ls)

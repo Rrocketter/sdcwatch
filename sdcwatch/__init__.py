@@ -6,6 +6,7 @@ from .detectors import (  # noqa: E402
     Event,
     EventLog,
     ABFTMonitor,
+    CalibrationError,
     WeightFingerprint,
     CanaryCheck,
     ActivationStats,
@@ -15,6 +16,6 @@ from .attention import AttentionCheck  # noqa: E402
 __all__ = [
     "__version__",
     "Fault", "FaultInjector", "flip_bit", "random_fault", "output_sizes",
-    "Event", "EventLog", "ABFTMonitor", "WeightFingerprint", "CanaryCheck", "ActivationStats",
+    "Event", "EventLog", "ABFTMonitor", "CalibrationError", "WeightFingerprint", "CanaryCheck", "ActivationStats",
     "AttentionCheck",
 ]

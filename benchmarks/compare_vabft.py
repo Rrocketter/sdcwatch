@@ -86,6 +86,7 @@ FULL_MARGINS = (1.5, 3.0)  # (Ma, Mb) of the full-row rule
 NEW_SAME = 3.0        # margin of the same-input form
 NEW_CALIBRATION = 32  # pairs of each kind
 FULL_RULE = "new limit, full row"
+KERNEL_RULE = "new limit, in the kernel"
 FULL_SHARE = 0.1  # the share of c^2 in the random term of the full-row rule
 FRESH_SEEDS = 300_000_000  # seeds from here on are drawn on the device
 FRESH_SETS = {1: 300_000_000, 2: 500_000_000}  # added to every seed by --fresh-seeds
@@ -218,6 +219,15 @@ class Case:
         w = self.w.float()
         return self.exp.abs(), (self.xf ** 2 @ ((w ** 2).sum(0) + FULL_SHARE * w.sum(0) ** 2)).sqrt()
 
+    def kernel_ratio(self, fault=None):
+        """Worst ratio of the tight limit, computed and compared inside sdcwatch's kernel. Over 1 is an alarm."""
+        res = torch.zeros(1, device=self.x.device)
+        if not hasattr(self, "norms"):
+            self.norms = ta.tight_norms(self.w)
+        ta.abft_linear(self.x, self.w, None, self.c, self.norms, config=check_config(), res=res, fault=fault,
+                       tight=ta.tight_coefficients(self.x.dtype, self.k))
+        return float(res)
+
     def fault(self, row, col, bit, frac):
         """(partial sums of the hit row, did the stored output change?)"""
         if self.backend == "triton":
@@ -302,6 +312,7 @@ def run_size(size, a, dt, dev):
     rules = RULES + [PAPER_RULE] if dt == torch.float32 else RULES
     rules = rules + NEW_RULES if a.new_rules else rules
     rules = rules + [FULL_RULE] if a.full_row else rules
+    rules = rules + [KERNEL_RULE] if a.real_kernel else rules
     off = FRESH_SETS[a.fresh_seeds] if a.fresh_seeds else DEV_SEEDS if a.dev_seeds else 0
     # --- calibration: e_max for V-ABFT, one frozen limit for sdcwatch
     em = em_b = 0.0
@@ -329,6 +340,7 @@ def run_size(size, a, dt, dev):
         di = list(DISTS).index(dist)  # not the position in --dists, so a part of the run uses the same seeds
         largest = dict.fromkeys(FORMS, 0.0)
         full_largest = 0.0
+        same_verdict = [0, 0]  # with --real-kernel: comparisons, and how many disagree
         rng = random.Random(off + 7000 + di)
         fa = {r: 0 for r in rules}
         hits = {r: {b: 0 for b, _ in BITS} for r in rules}
@@ -374,20 +386,31 @@ def run_size(size, a, dt, dev):
                 tf, tb = c.bounds()
                 t = terms[j] if a.new_rules else None
                 u = full[j] if a.full_row else None
-                for r, v in judge(*d, tf, tb, t, u).items():
+                verdict = judge(*d, tf, tb, t, u)
+                if a.real_kernel:
+                    verdict[KERNEL_RULE] = not c.kernel_ratio() <= 1
+                    same_verdict[0] += 1
+                    same_verdict[1] += verdict[KERNEL_RULE] != verdict[FULL_RULE]
+                for r, v in verdict.items():
                     fa[r] += v
                 if g0 >= fault_pairs:
                     continue
                 for _ in range(math.ceil(a.flips / fault_pairs)):
                     row, col, bit = rng.randrange(size), rng.randrange(size), rng.randrange(32)
-                    part, visible = c.fault(row, col, bit, rng.random())
+                    frac = rng.random()
+                    part, visible = c.fault(row, col, bit, frac)
                     flips += 1
                     if not visible:
                         continue
                     name = next(b for b, r in BITS if bit in r)
                     vis[name] += 1
-                    for r, v in judge(*c.diffs(part, row), tf[row], tb[row], t and {k: (q[0][row], q[1][row]) for k, q in t.items()},
-                                      u and (u[0][row], u[1][row])).items():
+                    verdict = judge(*c.diffs(part, row), tf[row], tb[row], t and {k: (q[0][row], q[1][row]) for k, q in t.items()},
+                                    u and (u[0][row], u[1][row]))
+                    if a.real_kernel:
+                        verdict[KERNEL_RULE] = not c.kernel_ratio(ta.AccFault(row, col, bit, frac)) <= 1
+                        same_verdict[0] += 1
+                        same_verdict[1] += verdict[KERNEL_RULE] != verdict[FULL_RULE]
+                    for r, v in verdict.items():
                         hits[r][name] += v
         nv = sum(vis.values())
         res = {"clean_pairs": pairs, "flips": flips, "visible": nv, "visible_by_bits": vis, "rules": {}}
@@ -403,6 +426,9 @@ def run_size(size, a, dt, dev):
         if a.full_row:
             res["full_row_largest_clean"] = full_largest
             print(f"    largest clean difference / limit, {FULL_RULE}: {full_largest:.2f}")
+        if a.real_kernel:
+            res["kernel_verdicts"], res["kernel_disagrees"] = same_verdict
+            print(f"    kernel and Python disagree on {same_verdict[1]} of {same_verdict[0]} verdicts")
         out["dists"][dist] = res
     out["seconds"] = round(time.time() - t0, 1)
     return out
@@ -441,11 +467,15 @@ def main():
     ap.add_argument("--emax-pairs", type=int, default=100, help="each pair gives one trial per row")
     ap.add_argument("--new-rules", action="store_true", help="also judge with the candidate sdcwatch limit")
     ap.add_argument("--full-row", action="store_true", help="also judge with the full-row limit")
+    ap.add_argument("--real-kernel", action="store_true",
+                    help="with --full-row: also judge every case with the limit inside sdcwatch's kernel")
     ap.add_argument("--fresh-seeds", type=int, choices=FRESH_SETS, help="use the seeds of a test that confirms the full-row limit")
     ap.add_argument("--dev-seeds", action="store_true", help="use development seeds, not the final ones")
     ap.add_argument("--final-test", action="store_true", help="allow the new rules on the final seeds (one time)")
     ap.add_argument("--out", help="write OUT.json and OUT.md")
     a = ap.parse_args()
+    if a.real_kernel and not (a.full_row and a.backend != "torch" and a.dtype != "fp32"):
+        ap.error("--real-kernel needs --full-row, the triton backend, and bf16 or fp16")
     if a.dev_seeds and a.fresh_seeds:
         ap.error("choose one of --dev-seeds and --fresh-seeds")
     if (a.new_rules or a.full_row) and not (a.dev_seeds or a.final_test or a.fresh_seeds):

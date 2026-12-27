@@ -111,6 +111,27 @@ INTERPRET_CONFIG = KernelConfig(64, 64, 64, 1, 1, 1)  # big tiles = fewer slow i
 
 _tuned = {}
 
+# The tight limit, ABFTMonitor(limit="tight"). For each row of x, with K inputs and N outputs:
+#   1.5 a |x . c| + 3 b sqrt(x^2 . (c2 + 0.1 c^2)) + eps32 sqrt(K + N) sum|bias|
+# c and c2 are the column sums of w and w^2. a and b are fixed formulas in K, fitted on one GPU model.
+# NOTES-better-limits.md says how it was chosen and tested, and where it is known to fail.
+# A term that grows with |x . c| is also what V-ABFT uses (Yiheng Gao et al., arXiv 2602.08043).
+TIGHT_MARGINS = (1.5, 3.0)
+TIGHT_SHARE = 0.1
+TIGHT_MAX_K = 4096
+TIGHT_GPUS = ("NVIDIA RTX A4000",)  # the GPU models it was tested on
+
+
+def tight_coefficients(dtype: torch.dtype, k: int) -> Optional[Tuple[float, float]]:
+    """(1.5 a, 3 b) for the tight limit, or None where it was not tested."""
+    if dtype not in (torch.bfloat16, torch.float16) or k > TIGHT_MAX_K:
+        return None
+    if dtype == torch.bfloat16:
+        a, b = 2e-7 + 1.4e-5 * (k / 2048) ** 1.3, 6e-7 + 9.5e-6 * (k / 2048) ** 1.1
+    else:
+        a, b = 2e-7 + 1.27e-8 * k, 8e-7 + 6.6e-9 * k
+    return TIGHT_MARGINS[0] * a, TIGHT_MARGINS[1] * b
+
 
 if HAVE_TRITON:
 
@@ -133,6 +154,12 @@ if HAVE_TRITON:
     def _finite(v):
         return (v == v) & (tl.abs(v) < float("inf"))
 
+    @triton.jit
+    def _norm(small, big):
+        # Euclidean norm from sums of (2^40 t)^2 and (2^-66 t)^2. The first overflows for large t
+        # and the second loses small t, so between them they cover every fp32 value that matters.
+        return tl.where(_finite(small), tl.sqrt(small) * 9.094947017729282e-13, tl.sqrt(big) * 7.378697629483821e19)
+
     # slot only picks the res entry. Without do_not_specialize, Triton would compile
     # separate kernels for slot 1 and for multiples of 16, and the health check's
     # batched reads use slots 0 to 31, so those compiles would land in the timed loop.
@@ -140,13 +167,13 @@ if HAVE_TRITON:
     def _abft_linear_kernel(
         x_ptr, w_ptr, b_ptr, y_ptr, c_ptr, cabs_ptr,
         part_ptr, outpart_ptr, exp_ptr, bound_ptr,
-        cnt_ptr, res_ptr, bsum_ptr, babs_ptr, acc_c, slot,
+        cnt_ptr, res_ptr, bsum_ptr, babs_ptr, acc_c, slot, drift_c, random_c,
         M, N, K,
         stride_xm, stride_xk, stride_wn, stride_wk, stride_ym, stride_yn,
         inj_m, inj_n, inj_bit, inj_k,
         HAS_BIAS: tl.constexpr, CHECK: tl.constexpr, STORE_SUM: tl.constexpr, FINALIZE: tl.constexpr,
         INJECT: tl.constexpr, ROUND_TF32: tl.constexpr, INPUT_PRECISION: tl.constexpr,
-        EMULATE_BF16: tl.constexpr,
+        EMULATE_BF16: tl.constexpr, TIGHT: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr,
     ):
         pid = tl.program_id(0)
@@ -195,6 +222,7 @@ if HAVE_TRITON:
             # of K, so no tile carries much extra work.
             expv = tl.zeros((BLOCK_M,), dtype=tl.float32)
             bnd = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            big = tl.zeros((BLOCK_M,), dtype=tl.float32)
             per = tl.cdiv(n_k, num_pid_n)
             k_lo = pid_n * per
             k_hi = tl.minimum(k_lo + per, n_k)
@@ -208,7 +236,16 @@ if HAVE_TRITON:
                 cv = tl.load(c_ptr + kk, mask=k_ok, other=0.0)
                 ca = tl.load(cabs_ptr + kk, mask=k_ok, other=0.0)
                 expv += tl.sum(af * cv[None, :], axis=1)
-                bnd += tl.sum(tl.abs(af) * ca[None, :], axis=1)
+                if TIGHT:  # ca is the vector from tight_norms
+                    t = af * ca[None, :]
+                    ts = t * 1099511627776.0
+                    tb = t * 1.3552527156068805e-20
+                    bnd += tl.sum(ts * ts, axis=1)
+                    big += tl.sum(tb * tb, axis=1)
+                else:
+                    bnd += tl.sum(tl.abs(af) * ca[None, :], axis=1)
+            if TIGHT:
+                bnd = _norm(bnd, big)
             # masked columns hold exact zeros, so they do not change the sum
             pofs = rm * num_pid_n + pid_n
             tl.store(part_ptr + pofs, tl.sum(acc, axis=1), mask=m_ok)
@@ -233,6 +270,7 @@ if HAVE_TRITON:
                 got = tl.zeros((BLOCK_M,), dtype=tl.float32)
                 e = tl.zeros((BLOCK_M,), dtype=tl.float32)
                 bd = tl.zeros((BLOCK_M,), dtype=tl.float32)
+                bg = tl.zeros((BLOCK_M,), dtype=tl.float32)
                 rc = tl.arange(0, 32)
                 for j in range(0, num_pid_n, 32):
                     cc = j + rc
@@ -241,10 +279,20 @@ if HAVE_TRITON:
                     # .cg: read from L2, never a stale L1 line from an earlier layer
                     got += tl.sum(tl.load(part_ptr + ofs, mask=msk, other=0.0, cache_modifier=".cg"), axis=1)
                     e += tl.sum(tl.load(exp_ptr + ofs, mask=msk, other=0.0, cache_modifier=".cg"), axis=1)
-                    bd += tl.sum(tl.load(bound_ptr + ofs, mask=msk, other=0.0, cache_modifier=".cg"), axis=1)
+                    if TIGHT:
+                        t = tl.load(bound_ptr + ofs, mask=msk, other=0.0, cache_modifier=".cg")
+                        ts = t * 1099511627776.0
+                        tb = t * 1.3552527156068805e-20
+                        bd += tl.sum(ts * ts, axis=1)
+                        bg += tl.sum(tb * tb, axis=1)
+                    else:
+                        bd += tl.sum(tl.load(bound_ptr + ofs, mask=msk, other=0.0, cache_modifier=".cg"), axis=1)
                 bsum = tl.load(bsum_ptr)
                 babs = tl.load(babs_ptr)
-                r = tl.abs(got - (e + bsum)) / (acc_c * (bd + babs) + 1e-30)
+                if TIGHT:
+                    r = tl.abs(got - (e + bsum)) / (drift_c * tl.abs(e) + random_c * _norm(bd, bg) + acc_c * babs + 1e-30)
+                else:
+                    r = tl.abs(got - (e + bsum)) / (acc_c * (bd + babs) + 1e-30)
                 r = tl.where(_finite(got) & _finite(e) & _finite(r), r, float("inf"))
                 r = tl.where(m_ok, r, 0.0)
                 tl.atomic_max(res_ptr + slot, tl.max(r, axis=0))
@@ -253,8 +301,8 @@ if HAVE_TRITON:
     @triton.jit
     def _abft_finalize_kernel(
         part_ptr, exp_ptr, bound_ptr, bsum_ptr, babs_ptr, y_ptr, outpart_ptr, res_ptr,
-        M, NPN, N, stride_ym, stride_yn, acc_c, store_c, slot_acc, slot_store,
-        STORE: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr,
+        M, NPN, N, stride_ym, stride_yn, acc_c, store_c, drift_c, random_c, slot_acc, slot_store,
+        STORE: tl.constexpr, TIGHT: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr,
     ):
         # One launch per layer: compares the accumulator row sums with x . c (and,
         # with STORE, the stored output's row sums with what the kernel wrote), and
@@ -267,18 +315,29 @@ if HAVE_TRITON:
         ref = tl.zeros((BLOCK_R,), dtype=tl.float32)
         e = tl.zeros((BLOCK_R,), dtype=tl.float32)
         bd = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        bg = tl.zeros((BLOCK_R,), dtype=tl.float32)
         for j in range(0, NPN, BLOCK_C):
             cc = j + rc
             msk = r_ok[:, None] & (cc < NPN)[None, :]
             ofs = rr[:, None] * NPN + cc[None, :]
             got += tl.sum(tl.load(part_ptr + ofs, mask=msk, other=0.0), axis=1)
             e += tl.sum(tl.load(exp_ptr + ofs, mask=msk, other=0.0), axis=1)  # x . c partials per column tile
-            bd += tl.sum(tl.load(bound_ptr + ofs, mask=msk, other=0.0), axis=1)
+            if TIGHT:
+                t = tl.load(bound_ptr + ofs, mask=msk, other=0.0)
+                ts = t * 1099511627776.0
+                tb = t * 1.3552527156068805e-20
+                bd += tl.sum(ts * ts, axis=1)
+                bg += tl.sum(tb * tb, axis=1)
+            else:
+                bd += tl.sum(tl.load(bound_ptr + ofs, mask=msk, other=0.0), axis=1)
             if STORE:
                 ref += tl.sum(tl.load(outpart_ptr + ofs, mask=msk, other=0.0), axis=1)
         bsum = tl.load(bsum_ptr)
         babs = tl.load(babs_ptr)
-        r = tl.abs(got - (e + bsum)) / (acc_c * (bd + babs) + 1e-30)
+        if TIGHT:
+            r = tl.abs(got - (e + bsum)) / (drift_c * tl.abs(e) + random_c * _norm(bd, bg) + acc_c * babs + 1e-30)
+        else:
+            r = tl.abs(got - (e + bsum)) / (acc_c * (bd + babs) + 1e-30)
         r = tl.where(_finite(got) & _finite(e) & _finite(r), r, float("inf"))
         r = tl.where(r_ok, r, 0.0)
         tl.atomic_max(res_ptr + slot_acc, tl.max(r, axis=0))
@@ -299,13 +358,15 @@ if HAVE_TRITON:
 
 
 def finalize(part, exp, bound, bsum, babs, K: int, N: int, y2d=None, outpart=None,
-             res=None, slot_acc: int = 0, slot_store: int = 1) -> torch.Tensor:
+             res=None, slot_acc: int = 0, slot_store: int = 1,
+             tight: Optional[Tuple[float, float]] = None) -> torch.Tensor:
     """Fold one layer's checksum data into res (fp32 vector) with atomic_max.
 
     res[slot_acc]   = max(res[slot_acc], worst row of acc_ratio(...))
     res[slot_store] = max(res[slot_store], worst row of store_ratio(...)), if outpart is given
     Same math as acc_ratio and store_ratio, in one kernel launch. Ratios are in fp32
-    noise units; non-finite sums give inf. Returns res.
+    noise units, or in units of the tight limit if tight is given; non-finite sums
+    give inf. Returns res.
     """
     M, npn = part.shape
     store = outpart is not None
@@ -323,8 +384,8 @@ def finalize(part, exp, bound, bsum, babs, K: int, N: int, y2d=None, outpart=Non
     _abft_finalize_kernel[(-(-M // block_r),)](
         part, exp, bound, bsum, babs, y2d, outpart, res,
         M, npn, N, y2d.stride(0), y2d.stride(1),
-        eps * math.sqrt(K + N), eps * math.sqrt(N), slot_acc, slot_store,
-        STORE=store, BLOCK_R=block_r, BLOCK_C=128 if INTERPRET else 256, num_warps=4,
+        eps * math.sqrt(K + N), eps * math.sqrt(N), *(tight or (0.0, 0.0)), slot_acc, slot_store,
+        STORE=store, TIGHT=tight is not None, BLOCK_R=block_r, BLOCK_C=128 if INTERPRET else 256, num_warps=4,
     )
     return res
 
@@ -418,7 +479,8 @@ def _launch_kernel(grid: int, ptrs: tuple, scalars: tuple, ints: tuple, consts: 
 
 def _launch(x, w, b, c, cabs, cfg: KernelConfig, check: bool, store_sum: bool,
             fault: Optional[AccFault], input_precision: str, round_tf32: bool,
-            res: Optional[torch.Tensor] = None, slot: int = 0, bsum=None, babs=None):
+            res: Optional[torch.Tensor] = None, slot: int = 0, bsum=None, babs=None,
+            tight: Optional[Tuple[float, float]] = None):
     M, K = x.shape
     N = w.shape[0]
     emulate = INTERPRET and x.dtype == torch.bfloat16
@@ -459,10 +521,10 @@ def _launch(x, w, b, c, cabs, cfg: KernelConfig, check: bool, store_sum: bool,
         npm * npn,
         (x, w, b if b is not None else w, y, c if c is not None else w, cabs if cabs is not None else w,
          part, outpart, exp, bound, cnt, res, bsum, babs),
-        (eps * math.sqrt(K + N), slot),
+        (eps * math.sqrt(K + N), slot, *(tight or (0.0, 0.0))),
         (M, N, K, x.stride(0), x.stride(1), w.stride(0), w.stride(1), y.stride(0), y.stride(1), *inj),
         (b is not None, check, store_sum, finalize_in_kernel, fault is not None, round_tf32, input_precision,
-         emulate, cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m),
+         emulate, tight is not None, cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m),
         cfg)
     if emulate:
         y = y.to(out_dtype)
@@ -471,12 +533,13 @@ def _launch(x, w, b, c, cabs, cfg: KernelConfig, check: bool, store_sum: bool,
     return y, part, exp, bound, (outpart if store_sum else None)
 
 
-def _pick_config(x, w, b, c, cabs, check, store_sum, input_precision, round_tf32) -> KernelConfig:
+def _pick_config(x, w, b, c, cabs, check, store_sum, input_precision, round_tf32,
+                 tight=None) -> KernelConfig:
     if INTERPRET:
         return INTERPRET_CONFIG
     M, K = x.shape
     N = w.shape[0]
-    key = (M, N, K, x.dtype, check, store_sum, input_precision, round_tf32, x.device.index)
+    key = (M, N, K, x.dtype, check, store_sum, input_precision, round_tf32, x.device.index) + (("tight",) if tight else ())
     cfg = _tuned.get(key)
     if cfg is not None:
         return cfg
@@ -489,7 +552,7 @@ def _pick_config(x, w, b, c, cabs, check, store_sum, input_precision, round_tf32
     for cfg in cands:
         try:
             t = do_bench(lambda: _launch(x, w, b, c, cabs, cfg, check, store_sum, None,
-                                         input_precision, round_tf32), warmup=5, rep=20)
+                                         input_precision, round_tf32, tight=tight), warmup=5, rep=20)
         except Exception as e:  # config does not fit this GPU (shared memory, registers)
             errors.append((cfg, e))
             continue
@@ -509,7 +572,8 @@ def abft_linear(x: torch.Tensor, w: torch.Tensor, b: Optional[torch.Tensor] = No
                 check: bool = True, store_sum: bool = False, fault: Optional[AccFault] = None,
                 tf32: bool = False, config: Optional[KernelConfig] = None,
                 res: Optional[torch.Tensor] = None, slot: int = 0,
-                bsum: Optional[torch.Tensor] = None, babs: Optional[torch.Tensor] = None):
+                bsum: Optional[torch.Tensor] = None, babs: Optional[torch.Tensor] = None,
+                tight: Optional[Tuple[float, float]] = None):
     """y = x @ w.T + b for 2D x [M, K] and w [N, K], plus checksum data.
 
     c, cabs: fp32 column sums of w and |w| (length K), required when check=True.
@@ -521,10 +585,14 @@ def abft_linear(x: torch.Tensor, w: torch.Tensor, b: Optional[torch.Tensor] = No
     the checksums and does res[slot] = max(res[slot], worst row ratio), same math
     as acc_ratio. One launch, no partial sums returned.
 
+    tight: the pair from tight_coefficients(x.dtype, K), to use the tight limit. cabs is
+    then the vector from tight_norms(w), and a ratio of 1 is the limit itself.
+
     Returns (y, part, exp, bound, outpart). Without res:
       part    [M, n_col_tiles] fp32 row sums of the accumulator (incl. bias)
       exp     [M, n_col_tiles] fp32 partial x . c (bias not included); sum over dim 1
       bound   [M, n_col_tiles] fp32 partial |x| . cabs, for the tolerance
+              (with tight: the norm of x * cabs over the tile's share of K)
       outpart [M, n_col_tiles] fp32 row sums of the rounded output (store_sum)
     With res, part/exp/bound are None.
     """
@@ -542,9 +610,9 @@ def abft_linear(x: torch.Tensor, w: torch.Tensor, b: Optional[torch.Tensor] = No
     # IEEE, because most AMD GPUs have no TF32 and Triton refuses "tf32" there.
     input_precision = "ieee" if (rocm or (is32 and not round_tf32)) else "tf32"
     if config is None:
-        config = _pick_config(x, w, b, c, cabs, check, store_sum, input_precision, round_tf32)
+        config = _pick_config(x, w, b, c, cabs, check, store_sum, input_precision, round_tf32, tight)
     return _launch(x, w, b, c, cabs, config, check, store_sum, fault, input_precision, round_tf32,
-                   res, slot, bsum, babs)
+                   res, slot, bsum, babs, tight)
 
 
 def round_tf32_torch(t: torch.Tensor) -> torch.Tensor:
@@ -569,9 +637,26 @@ def column_sums(w: torch.Tensor, tf32: bool = False) -> Tuple[torch.Tensor, torc
     return wd.sum(0).float().contiguous(), wd.abs().sum(0).float().contiguous()
 
 
-def acc_ratio(part, exp, bound, bsum: float, babs: float, K: int, N: int) -> torch.Tensor:
-    """Per-row |accumulator row sum - expected| in units of the fp32 noise scale."""
+@torch.no_grad()
+def tight_norms(w: torch.Tensor) -> torch.Tensor:
+    """sqrt(c2 + 0.1 c^2) for each input, in fp32: what the kernel needs for the tight limit.
+
+    It is summed in float64, so squares of large or tiny weights do not overflow or vanish.
+    """
+    c2 = torch.linalg.vector_norm(w, 2, dim=0, dtype=torch.float64) ** 2
+    return (c2 + TIGHT_SHARE * w.sum(0, dtype=torch.float64) ** 2).sqrt().float().contiguous()
+
+
+def acc_ratio(part, exp, bound, bsum: float, babs: float, K: int, N: int,
+              tight: Optional[Tuple[float, float]] = None) -> torch.Tensor:
+    """Per-row |accumulator row sum - expected| in units of the fp32 noise scale, or of the tight limit."""
     got = part.sum(1)
+    if tight is not None:
+        e = exp.sum(1)
+        norm = bound.double().norm(dim=1)
+        scale = tight[0] * e.abs() + tight[1] * norm + torch.finfo(torch.float32).eps * math.sqrt(K + N) * babs + 1e-30
+        r = ((got - (e + bsum)).abs() / scale).float()
+        return torch.where(torch.isfinite(got) & torch.isfinite(e) & torch.isfinite(r), r, torch.full_like(r, float("inf")))
     if exp.dim() == 2:  # per-column-tile partials
         exp, bound = exp.sum(1), bound.sum(1)
     diff = (got - (exp + bsum)).abs()

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import math
 import types
+import warnings
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -41,6 +42,76 @@ class EventLog:
 
     def detectors(self) -> set:
         return {e.detector for e in self.events}
+
+
+class CalibrationError(RuntimeError):
+    """A layer gave a wrong result during calibration, so no limit was set from it."""
+
+
+REFERENCE_ROWS = 32  # calibration: rows checked element by element on the CPU
+# Largest clean ratio that calibration accepts, in the units of each limit. A ratio above it with a
+# correct output means that the checksum side is wrong. The largest clean ratios we could make on
+# purpose were 10.8 (standard, K = 4096) and 8.6 (tight). Standard ratios grow with sqrt(K).
+SAFE_RATIO = 16.0
+TIGHT_CALIBRATION_MARGIN = 1.5  # chosen on development seeds, see NOTES-better-limits.md
+
+
+@torch.no_grad()
+def _reference_error(x: torch.Tensor, w: torch.Tensor, b: Optional[torch.Tensor], y: torch.Tensor,
+                     c: Optional[torch.Tensor] = None, tf32: bool = False) -> Optional[str]:
+    """Compare y = x W^T + b with a float64 product on the CPU. None if it is right.
+
+    A limit that is learned on the GPU must not be learned from a fault. Yiheng Gao found that problem
+    in the health check: a fault that was there from the start raised its own limit. The rows whose
+    sums are furthest from x . c are checked element by element, plus evenly spaced ones, because a
+    stuck output column can leave every row equally wrong. c, the stored column sums of w, is checked too.
+    """
+    x, y = x.detach(), y.detach()
+    m, k = x.shape
+    wd = w.detach().cpu().double()
+    f32 = torch.finfo(torch.float32).eps
+    if c is not None:
+        cd, total = wd.sum(0), wd.abs().sum(0)
+        tol = (2 ** -10 if tf32 else 16 * f32 * math.sqrt(wd.shape[0])) * total + 1e-37
+        bad = ~((c.detach().cpu().double() - cd).abs() <= tol) & torch.isfinite(cd) & (total < 1e38)
+        if bad.any():
+            j = int(bad.nonzero()[0])
+            return f"the stored checksum of input {j} is {float(c[j]):.6g}, expected {float(cd[j]):.6g}"
+    if m > REFERENCE_ROWS:
+        half = REFERENCE_ROWS // 2
+        cs = w.detach().sum(0, dtype=torch.float32)
+        bsum = b.detach().sum(dtype=torch.float32) if b is not None else 0.0
+        far = (y.sum(1, dtype=torch.float32) - x.float() @ cs - bsum).abs().nan_to_num(nan=float("inf"))
+        rows = torch.unique(torch.cat([far.topk(half).indices.cpu(), torch.linspace(0, m - 1, half).long()]))
+    else:
+        rows = torch.arange(m)
+    pick = rows.to(x.device)
+    xd, yd = x[pick].cpu().double(), y[pick].cpu().double()
+    ref, size = xd @ wd.t(), xd.abs() @ wd.abs().t()
+    if b is not None:
+        bd = b.detach().cpu().double()
+        ref, size = ref + bd, size + bd.abs()
+    else:
+        bd = torch.zeros(1, dtype=torch.float64)
+    # output rounding (some backends round again after adding the bias), plus the largest rounding error of
+    # K accumulated products
+    out = torch.finfo(y.dtype)
+    if x.dtype == torch.bfloat16:
+        acc = 2 * (2e-7 + 1.4e-5 * (k / 2048) ** 1.3)
+    elif x.dtype == torch.float16:
+        acc = 2 * (2e-7 + 1.27e-8 * k)
+    else:
+        acc = 2.0 ** -10 if tf32 else 0.0
+    if y.dtype != w.dtype:  # autocast also rounds the inputs and the weights
+        acc += 2 * out.eps
+    tol = out.eps * (ref.abs() + bd.abs()) + (acc + 16 * f32 * math.sqrt(k)) * size + 4 * out.tiny
+    known = torch.isfinite(ref) & (size < 1e38) & (ref.abs() < 0.99 * out.max)  # elsewhere y may overflow
+    bad = known & ~((yd - ref).abs() <= tol)
+    if not bad.any():
+        return None
+    i, j = bad.nonzero()[0].tolist()
+    return (f"output [{int(rows[i])}, {j}] is {float(yd[i, j]):.6g}, expected {float(ref[i, j]):.6g} "
+            "(float64 reference on the CPU)")
 
 
 class _FusedLinearFn(torch.autograd.Function):
@@ -87,11 +158,18 @@ class ABFTMonitor:
     fp32 noise only, in every precision. check_store=True also re-reads the stored
     output and compares its row sum with the one the kernel wrote, to catch faults
     on the store path or in memory after the store (logged as name + "_store").
+
+    limit="tight" (fused only, off by default) uses a tighter limit for the forward
+    check of bf16 and fp16 layers with up to 4096 inputs. It catches more small
+    faults. It was tested on one GPU model, and it can give false alarms when both
+    the inputs and the weights of each output have an average far from zero. All
+    other checks keep the standard limit. limit_report() shows what each layer uses.
     """
 
     def __init__(self, model: nn.Module, log: EventLog, tau: float = 64.0, name: str = "abft",
                  deferred: Optional[bool] = None, fused: bool = False, check_store: bool = False,
-                 tf32: Optional[bool] = None, check_backward: bool = False) -> None:
+                 tf32: Optional[bool] = None, check_backward: bool = False,
+                 limit: str = "standard") -> None:
         """deferred: keep results on the device and only read them in flush(), so the
         check never forces a GPU sync mid-forward. Defaults to True on CUDA.
 
@@ -99,7 +177,15 @@ class ABFTMonitor:
         Linear, dL/dx = dL/dy W and dL/dW = dL/dy^T x, through the checked kernel.
         Mismatches are logged as name + "_bwd". The bias gradient (a sum) is not
         checked."""
+        if limit not in ("standard", "tight"):
+            raise ValueError(f'limit must be "standard" or "tight", got {limit!r}')
+        if limit == "tight" and not fused:
+            raise ValueError('limit="tight" needs fused=True')
         self.log = log
+        self.limit = limit
+        self._tight = {}  # layer -> coefficients, for the layers that use the tight limit
+        self._checked = {}  # calibration: key -> largest ratio whose output was checked on the CPU
+        self._wrong = {}  # calibration: key -> what was wrong
         if deferred is None:
             deferred = any(p.is_cuda for p in model.parameters())
         self.deferred = deferred
@@ -126,6 +212,12 @@ class ABFTMonitor:
             dev = next(model.parameters()).device
             if not triton_abft.available(dev):
                 raise RuntimeError(f"fused ABFT needs Triton on CUDA (or TRITON_INTERPRET=1 on CPU); got {dev}")
+            if limit == "tight" and dev.type == "cuda":
+                gpu = torch.cuda.get_device_name(dev)
+                if gpu not in triton_abft.TIGHT_GPUS:
+                    warnings.warn(f"sdcwatch: the tight limit was only tested on {', '.join(triton_abft.TIGHT_GPUS)}, "
+                                  f"not on {gpu}. It may give false alarms here. "
+                                  "Run scripts/check_new_gpu.py to test this GPU.", stacklevel=2)
         for name, m in model.named_modules():
             if isinstance(m, nn.Linear):
                 self._attach(name, m)
@@ -139,7 +231,7 @@ class ABFTMonitor:
             self._mods[name] = m
             for key in (name, name + "#store") + ((name + "#bwd_x", name + "#bwd_w") if self.check_backward else ()):
                 self._slots[key] = len(self._slots)
-            self.state[name] = self._fused_state(m)
+            self.state[name] = self._fused_state(name, m)
             m.forward = types.MethodType(lambda mod, x, name=name: self._fused_forward(name, mod, x), m)
             if self.check_store:
                 # The store check must see the output after every other forward hook
@@ -147,7 +239,7 @@ class ABFTMonitor:
                 # in-kernel check needs no hook: a module with hooks takes PyTorch's
                 # slower call path, which costs host time on every layer.
                 self.handles.append(m.register_forward_hook(
-                    lambda mod, inp, out, name=name: self._check_fused(name, mod, out)))
+                    lambda mod, inp, out, name=name: self._check_fused(name, mod, out, inp[0])))
             return
         w = m.weight.detach()
         acc = torch.float64 if w.device.type == "cpu" else torch.float32
@@ -156,12 +248,18 @@ class ABFTMonitor:
         b = m.bias.detach().to(acc) if m.bias is not None else None
         self.state[name] = (c, c_abs, b, acc, torch.finfo(w.dtype).eps)
         self.handles.append(m.register_forward_hook(
-            lambda mod, inp, out, name=name: self._check(name, inp[0], out)))
+            lambda mod, inp, out, name=name: self._check(name, inp[0], out, mod)))
 
     @torch.no_grad()
-    def _fused_state(self, m: nn.Linear) -> dict:
-        from .triton_abft import column_sums
+    def _fused_state(self, name: str, m: nn.Linear) -> dict:
+        from .triton_abft import column_sums, tight_coefficients, tight_norms
         c, cabs = column_sums(m.weight.detach(), tf32=self.tf32)
+        tight = tight_coefficients(m.weight.dtype, m.in_features) if self.limit == "tight" else None
+        if tight is not None:
+            self._tight[name] = tight
+            cabs = tight_norms(m.weight.detach())
+        else:
+            self._tight.pop(name, None)
         if m.bias is not None:
             bf = m.bias.detach().float()
             bsum, babs = bf.sum().reshape(1), bf.abs().sum().reshape(1)
@@ -181,17 +279,80 @@ class ABFTMonitor:
         self.flush()  # do not mix pending checks into the calibration
         self.calibrating = True
         self._max_ratio.clear()
+        self._checked.clear()
+        self._wrong.clear()
 
     def finish_calibration(self, margin: float = 8.0, floor: float = 1e-3) -> dict:
         """Set each layer's threshold to margin x the worst clean error seen.
 
         The analytic bound is very loose in practice (clean errors sit near
         0.001x of it), so calibration makes the check far more sensitive.
+
+        Layers with the tight limit already have a limit, and calibration can only make it
+        wider: max(1, 1.5 x the worst clean error). margin and floor do not apply to them.
+
+        A fault that was there during calibration must not set its own limit, so some outputs
+        of every layer were compared with a float64 product on the CPU. If one was wrong, this
+        raises CalibrationError and sets no limits.
         """
         self.flush()
         self.calibrating = False
-        self.layer_tau = {k: max(v * margin, floor) for k, v in self._max_ratio.items()}
+        for k, v in self._max_ratio.items():
+            if v > self._checked.get(k, -1.0):
+                self._wrong.setdefault(k, "its result was not checked, because it came from a CUDA graph replay. "
+                                          "Calibrate without the graph")
+        if self._wrong:
+            self.layer_tau = {}
+            raise CalibrationError("no limits were set, because calibration found a problem in " + "; ".join(
+                f"{k}: {why}" for k, why in self._wrong.items()))
+        self.layer_tau = {k: max(1.0, v * TIGHT_CALIBRATION_MARGIN) if k in self._tight else max(v * margin, floor)
+                          for k, v in self._max_ratio.items()}
         return dict(self.layer_tau)
+
+    def _tolerance(self, key: str) -> float:
+        return self.layer_tau.get(key, 1.0 if key in self._tight else self.tau)
+
+    def limits(self) -> dict:
+        """{check: {"limit": "tight" or "standard", "calibrated": bool, "threshold": float}}.
+
+        A tight threshold of 1 is the tight limit itself. A standard one is in fp32 noise units.
+        """
+        return {k: {"limit": "tight" if k in self._tight else "standard", "calibrated": k in self.layer_tau,
+                    "threshold": self._tolerance(k)} for k in (self._slots if self.fused else self.state)}
+
+    def limit_report(self) -> str:
+        """Which limit every layer uses, as a table to print."""
+        rows = [("check", "limit", "calibrated", "threshold")]
+        rows += [(k, v["limit"], "yes" if v["calibrated"] else "no", f"{v['threshold']:.3g}") for k, v in self.limits().items()]
+        width = [max(len(r[i]) for r in rows) for i in range(4)]
+        return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, width)).rstrip() for r in rows)
+
+    def _check_calibration(self, key: str, ratio: Optional[float], x: torch.Tensor, w: torch.Tensor,
+                           b: Optional[torch.Tensor], y: torch.Tensor, c: Optional[torch.Tensor] = None) -> None:
+        """Check one clean output on the CPU, the first time and whenever it raises the layer's ratio.
+
+        ratio: the largest ratio so far, or None to read it from the results on the device.
+        """
+        if ratio is None:
+            if x.is_cuda and torch.cuda.is_current_stream_capturing():
+                return  # finish_calibration() reports it
+            ratio = float(self._res[self._slots[key]])
+        finite = math.isfinite(ratio)
+        if key in self._wrong or (finite and ratio <= self._checked.get(key, -1.0)):
+            return
+        why = _reference_error(x, w, b, y, c, self.tf32 and x.dtype == torch.float32)
+        safe = SAFE_RATIO * (1.0 if key in self._tight else max(1.0, math.sqrt(x.shape[1] / 2048)))
+        if why is None and finite and ratio > safe and y.dtype == w.dtype:
+            why = f"its checksum error is {ratio:.3g}, above the largest safe value of {safe:.3g}, but its output is right"
+        if why is None:
+            if finite:
+                self._checked[key] = ratio
+            return
+        self._wrong[key] = why
+        self.log.add(Event(self._detector(key), key.split("#")[0], f"wrong during calibration: {why}"))
+
+    def _detector(self, key: str) -> str:
+        return self.name + {"store": "_store", "bwd_x": "_bwd", "bwd_w": "_bwd"}.get(key.partition("#")[2], "")
 
     @torch.no_grad()
     def refresh(self, model: nn.Module) -> None:
@@ -200,8 +361,9 @@ class ABFTMonitor:
             if name not in self.state:
                 continue
             if self.fused:
-                old, new = self.state[name], self._fused_state(m)
-                if all(old[k].shape == v.shape and old[k].device == v.device for k, v in new.items()):
+                old, was = self.state[name], self._tight.get(name)
+                new = self._fused_state(name, m)
+                if was == self._tight.get(name) and all(old[k].shape == v.shape and old[k].device == v.device for k, v in new.items()):
                     for k, v in new.items():  # in place: a captured CUDA graph keeps these addresses
                         old[k].copy_(v)
                 else:
@@ -214,8 +376,9 @@ class ABFTMonitor:
 
     # ------------------------------------------------------------ unfused path
     @torch.no_grad()
-    def _check(self, name: str, x: torch.Tensor, y: torch.Tensor) -> None:
+    def _check(self, name: str, x: torch.Tensor, y: torch.Tensor, m: nn.Linear) -> None:
         c, c_abs, b, acc, eps = self.state[name]
+        x_in = x
         x = x.to(acc)
         expected = x @ c
         bound = x.abs() @ c_abs
@@ -233,8 +396,11 @@ class ABFTMonitor:
         finite = torch.isfinite(got)
         if self.calibrating:
             r = torch.where(finite, diff / scale, torch.zeros_like(diff)).max()
+            self._check_calibration(name, float(r.float()) if bool(finite.all()) else math.inf,
+                                    x_in.reshape(-1, x_in.shape[-1]).to(m.weight.dtype), m.weight, m.bias,
+                                    y.reshape(-1, y.shape[-1]), c)
         else:
-            tol = self.layer_tau.get(name, self.tau) * scale
+            tol = self._tolerance(name) * scale
             r = torch.where(finite, diff / tol, torch.full_like(diff, float("inf"))).max()
         self._queue(name, self.name, r)
 
@@ -254,6 +420,8 @@ class ABFTMonitor:
             return cached[1]
         kw = dict(c=st["c"] if chk else None, cabs=st["cabs"] if chk else None, check=chk,
                   store_sum=store, tf32=self.tf32)
+        if chk and name in self._tight:
+            kw["tight"] = self._tight[name]
         if chk and not store:
             # the matmul kernel compares the checksums itself and writes into self._res
             if self._res is None:
@@ -291,6 +459,8 @@ class ABFTMonitor:
                 f.fired = True
             gx = abft_linear(gy, w.t(), None, st["c_bwd"], st["cabs_bwd"], fault=fault, tf32=self.tf32,
                              res=res, slot=self._slots[name + "#bwd_x"], bsum=st["zero"], babs=st["zero"])[0]
+            if self.calibrating:
+                self._check_calibration(name + "#bwd_x", None, gy, w.t(), None, gx, st["c_bwd"])
         if need_w:
             fault = None
             if f is not None and not f.fired and f.kind == "grad_weight":
@@ -299,6 +469,8 @@ class ABFTMonitor:
             cx, cxabs = column_sums(x2.detach().t(), tf32=self.tf32)
             gw = abft_linear(gy.t(), x2.detach().t(), None, cx, cxabs, fault=fault, tf32=self.tf32,
                              res=res, slot=self._slots[name + "#bwd_w"], bsum=st["zero"], babs=st["zero"])[0]
+            if self.calibrating:
+                self._check_calibration(name + "#bwd_w", None, gy.t(), x2.detach().t(), None, gw, cx)
         if not self.deferred:
             self.flush()
         return gx, gw
@@ -324,6 +496,8 @@ class ABFTMonitor:
             y, *stats = abft_linear(x2, w.detach(), None if b is None else b.detach(), **kw)
             holder["stats"] = tuple(stats)
         if inkernel:  # already compared inside the matmul kernel
+            if self.calibrating:
+                self._check_calibration(name, None, x2, w, b, y, self.state[name]["c"])
             if not self.deferred:
                 self.flush()
         elif kw["store_sum"]:
@@ -331,7 +505,7 @@ class ABFTMonitor:
         return y.view(*x.shape[:-1], N)
 
     @torch.no_grad()
-    def _check_fused(self, name: str, m: nn.Linear, out: torch.Tensor) -> None:
+    def _check_fused(self, name: str, m: nn.Linear, out: torch.Tensor, x: torch.Tensor) -> None:
         stats = m.__dict__.pop("_sdc_stats", None)
         if stats is None:
             return
@@ -346,7 +520,11 @@ class ABFTMonitor:
         st = self.state[name]
         y2d = out.detach().reshape(-1, m.out_features) if outpart is not None else None
         finalize(part, exp, bound, st["bsum"], st["babs"], m.in_features, m.out_features, y2d, outpart,
-                 self._res, self._slots[name], self._slots[name + "#store"])
+                 self._res, self._slots[name], self._slots[name + "#store"], self._tight.get(name))
+        if self.calibrating:
+            for key in (name, name + "#store"):
+                self._check_calibration(key, None, x.reshape(-1, m.in_features), m.weight, m.bias,
+                                        out.reshape(-1, m.out_features), st["c"])
         if not self.deferred:
             self.flush()
 
@@ -376,10 +554,10 @@ class ABFTMonitor:
                     if math.isfinite(v):
                         self._max_ratio[key] = max(self._max_ratio.get(key, 0.0), v)
                     continue
-                tol = self.layer_tau.get(key, self.tau)
+                tol = self._tolerance(key)
                 if not v <= tol:  # also true for NaN
-                    det = self.name + {"store": "_store", "bwd_x": "_bwd", "bwd_w": "_bwd"}.get(key.partition("#")[2], "")
-                    self.log.add(Event(det, key.split("#")[0], f"checksum mismatch, {v / tol:.1f}x tolerance"))
+                    self.log.add(Event(self._detector(key), key.split("#")[0], f"checksum mismatch, {v / tol:.1f}x tolerance"
+                                       + (" (tight limit)" if key in self._tight else "")))
         if not self._pending:
             return
         vals = torch.stack([r.float() for *_, r in self._pending]).tolist()
