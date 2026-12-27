@@ -14,21 +14,21 @@ In each step the hardware lines up 8 products with the accumulator, cuts every t
 
 A cut always moves a value toward zero. On positive inputs every step loses a little in the same direction, so the losses add up. On inputs that average to zero the losses have mixed signs and mostly cancel. fp32 uses the normal cores, which round to nearest, so it has no such drift.
 
-This is proven for this GPU model and this kernel. Other GPU models were not tested.
+The evidence is this exact match, on one GPU model and one kernel configuration. Other GPU models were not tested.
 
 ## How the clean error grows
 
 From `benchmarks/measure_clean_error.py`, over all pairs of K and N from 1024, 2048 and 4096. The error is the checked value: row sum of the accumulator minus expected row sum.
 
-| | Mean, positive inputs | Spread, zero-average inputs |
-|---|---|---|
-| bf16 | grows as K^2.4 N | grows as K^1.6 N^0.5 |
-| fp16 | grows as K^2.0 N | grows as K^1.5 N^0.5 |
-| fp32 | no steady drift | grows as K N^0.5 |
+| | Mean, positive inputs | Spread, positive inputs | Spread, zero-average inputs |
+|---|---|---|---|
+| bf16 | grows as K^2.4 N | K^1.7 to K^1.9, times N | K^1.5 to K^1.7, times N^0.5 |
+| fp16 | grows as K^2.0 N | K^1.5 N | K^1.5 N^0.5 |
+| fp32 | no steady drift | K N | K N^0.5 |
 
 At K = N = 2048 the mean error on |N(0,1)| is -1.3e-5 of the row sum in bf16 and -2.5e-5 in fp16. On N(1,1) it is -4.0e-6 and -1.2e-5. The expected value x . c is not the cause: its own error is thousands of times smaller.
 
-The drift and random terms grow more slowly with K than the error does. So the coefficients depend on K, and they must be set for each layer shape.
+The drift and random terms grow more slowly with K than the error does. So the coefficients depend on K. In bf16 the drift coefficient a is 5.6e-6 at K = 1024, 1.4e-5 at 2048 and 3.4e-5 at 4096, and it is almost the same for every N. The coefficients must be set for each layer shape, or follow a rule in K that we have not fitted.
 
 ## The candidates
 
@@ -73,6 +73,8 @@ The current limit in this table is set on the same inputs that it checks. A froz
 
 Constant rows in x with normal weights are fine, at 0.23 of the limit or less.
 
+The health check has built-in patterns with constant or structured inputs (`ones` and `alternating`). It should keep setting its limit on the same inputs that it then checks. We did not run the new limit on those patterns.
+
 ## The choice, written before the final test
 
 **C with 256 columns, Ma = 2 and Mb = 4, frozen.** The script calls it "new C 256".
@@ -87,11 +89,18 @@ The final test:
 - The current limit is the rule "sdcwatch, same input".
 - The test is passed only if all of this is true in every dtype: 0 false alarms, more faults caught than the current limit on N(1,1) and on |N(0,1)|, and no loss of more than 1 point on any other input type.
 - The other new rules run beside it for information. They cannot replace the choice.
-- Each dtype runs in two parts of three input types, which use the same seeds as one long run.
+- Each dtype runs in two parts of three input types, which use the same seeds as one long run. For this, the seeds now follow the input type and not its position in `--dists`. A full run is unchanged, but an older run on a subset of types used other seeds.
 
 ## The final test: passed
 
 Run once, at commit `cad44bdae2ba395c1f72a0eee025a241b5745281`, with no local changes. It took 11 minutes on three GPUs. Each cell has the visible faults caught and the clean pairs with a false alarm. The old rules caught exactly the same faults as in NOTES-benchmark.md.
+
+```bash
+# for each dtype, two parts: --dists "N(1e-6,1)" "N(1,1)" "U(-1,1)" and --dists "truncated N(0,1)" "|N(0,1)|" "heavy tail (t3)"
+python benchmarks/compare_vabft.py --sizes 2048 --dtype bf16 --new-rules --final-test --pairs 256 --dists ... --out results/final/bf16_a
+```
+
+A was only compared on development seeds. It is not a rule in `compare_vabft.py` and was not in the final test.
 
 ### bf16, size 2048
 
@@ -141,16 +150,29 @@ The full-row form of C needs no extra dot product. `x^2 . c2` takes the place of
 
 The 256-column form needs both dot products once per block, so 8 times at N = 2048. We did not build it. As an estimate we timed today's check on a weight with 256 columns, and multiplied its extra time by the number of blocks:
 
-| Size | Check today | 256-column blocks, estimate |
-|---|---|---|
-| bf16, 2048 | 1.07x to 1.08x | 1.8x to 2.0x |
-| bf16, 4096 | 1.04x to 1.08x | 1.5x to 1.6x |
-| fp16, 2048 | 1.05x to 1.06x | 1.6x to 2.0x |
-| fp32, 2048 | 1.02x | 1.07x |
+| dtype | K | N | Check today | 256-column blocks, estimate |
+|---|---|---|---|---|
+| bf16 | 2048 | 2048 | 1.07x to 1.08x | 1.8x to 2.0x |
+| bf16 | 1024 | 4096 | 1.08x to 1.12x | 4.1x to 4.8x |
+| bf16 | 4096 | 4096 | 1.04x to 1.08x | 1.5x to 1.6x |
+| fp16 | 2048 | 2048 | 1.05x to 1.06x | 1.6x to 2.0x |
+| fp16 | 1024 | 4096 | 1.04x to 1.10x | 4.0x to 4.5x |
+| fp16 | 4096 | 4096 | 1.03x to 1.14x | 1.4x to 1.5x |
+| fp32 | 2048 | 2048 | 1.02x | 1.07x |
+| fp32 | 1024 | 4096 | 1.03x | 1.07x |
+| fp32 | 4096 | 4096 | 1.03x | 1.06x |
+
+The ranges cover two tile sizes, 64 x 64 and 128 x 128. fp32 used 64 x 64 only. M equals K.
 
 This is likely too high, because it counts some fixed costs of a launch once per block. A real kernel could do better, but 1.10x in bf16 looks hard to reach with 256 columns.
 
 The full-row form also met all three conditions in the final test, but it was not the choice we wrote down before the test. Its smallest gain was 0.6 points, on |N(0,1)| in fp16, which is within the noise.
+
+Work outside the forward kernel:
+
+- `refresh()` would compute c2 next to c after each weight update. The 256-column form needs c and c2 for every block.
+- In the backward check the roles change. For dL/dx, c2 comes from the rows of W and can be stored. For dL/dW, it comes from the activations and must be computed in every step, as the checksum vector is today.
+- The coefficients need clean runs for each layer shape.
 
 ## Limits of these results
 
