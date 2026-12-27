@@ -88,3 +88,73 @@ The final test:
 - The test is passed only if all of this is true in every dtype: 0 false alarms, more faults caught than the current limit on N(1,1) and on |N(0,1)|, and no loss of more than 1 point on any other input type.
 - The other new rules run beside it for information. They cannot replace the choice.
 - Each dtype runs in two parts of three input types, which use the same seeds as one long run.
+
+## The final test: passed
+
+Run once, at commit `cad44bdae2ba395c1f72a0eee025a241b5745281`, with no local changes. It took 11 minutes on three GPUs. Each cell has the visible faults caught and the clean pairs with a false alarm. The old rules caught exactly the same faults as in NOTES-benchmark.md.
+
+### bf16, size 2048
+
+| Inputs | Current limit | New limit (C, 256 columns) | V-ABFT, 256 columns | C, full row (information only) |
+|---|---|---|---|---|
+| N(1e-6,1) (1014 visible) | 87.4%, 0/256 | 94.8%, 0/256 | 82.0%, 0/256 | 91.0%, 0/256 |
+| N(1,1) (961 visible) | 64.2%, 0/256 | 86.4%, 0/256 | 89.4%, 0/256 | 68.1%, 0/256 |
+| U(-1,1) (1005 visible) | 89.5%, 0/256 | 94.1%, 0/256 | 89.5%, 0/256 | 90.8%, 0/256 |
+| truncated N(0,1) (1024 visible) | 90.1%, 0/256 | 94.5%, 0/256 | 90.0%, 0/256 | 91.9%, 0/256 |
+| \|N(0,1)\| (973 visible) | 61.6%, 0/256 | 92.1%, 0/256 | 94.0%, 0/256 | 72.1%, 0/256 |
+| heavy tail (t3) (1006 visible) | 79.2%, 0/256 | 93.4%, 0/256 | 66.4%, 0/256 | 89.3%, 0/256 |
+
+### fp16, size 2048
+
+| Inputs | Current limit | New limit (C, 256 columns) | V-ABFT, 256 columns | C, full row (information only) |
+|---|---|---|---|---|
+| N(1e-6,1) (1215 visible) | 73.2%, 0/256 | 79.8%, 0/256 | 63.5%, 0/256 | 74.1%, 0/256 |
+| N(1,1) (1168 visible) | 46.0%, 0/256 | 66.9%, 0/256 | 70.9%, 0/256 | 50.1%, 0/256 |
+| U(-1,1) (1177 visible) | 72.6%, 0/256 | 81.7%, 0/256 | 72.4%, 0/256 | 76.3%, 0/256 |
+| truncated N(0,1) (1208 visible) | 73.0%, 0/256 | 81.1%, 0/256 | 71.4%, 0/256 | 75.6%, 0/256 |
+| \|N(0,1)\| (1164 visible) | 53.4%, 0/256 | 72.1%, 0/256 | 76.8%, 0/256 | 54.0%, 0/256 |
+| heavy tail (t3) (1201 visible) | 65.2%, 0/256 | 80.1%, 0/256 | 51.1%, 0/256 | 72.7%, 0/256 |
+
+### fp32, size 2048
+
+| Inputs | Current limit | New limit (C, 256 columns) | V-ABFT, 256 columns | C, full row (information only) |
+|---|---|---|---|---|
+| N(1e-6,1) (1933 visible) | 52.5%, 0/256 | 59.1%, 0/256 | 58.1%, 0/256 | 56.4%, 0/256 |
+| N(1,1) (1941 visible) | 45.4%, 0/256 | 58.4%, 0/256 | 61.5%, 0/256 | 54.6%, 0/256 |
+| U(-1,1) (1938 visible) | 50.3%, 0/256 | 56.9%, 0/256 | 61.1%, 0/256 | 55.6%, 0/256 |
+| truncated N(0,1) (1917 visible) | 52.4%, 0/256 | 57.1%, 0/256 | 62.3%, 0/256 | 56.8%, 0/256 |
+| \|N(0,1)\| (1932 visible) | 48.2%, 0/256 | 59.7%, 0/256 | 62.1%, 0/256 | 54.2%, 0/256 |
+| heavy tail (t3) (1941 visible) | 49.8%, 0/256 | 57.1%, 0/256 | 50.2%, 0/256 | 54.8%, 0/256 |
+
+The new limit had 0 false alarms on 1,536 clean pairs in each dtype. It caught more faults than the current limit on every input type, by 4 to 31 points. The largest clean difference was 0.50 of the limit, on |N(0,1)| in all three dtypes.
+
+Where the new limit is worse:
+
+- V-ABFT with 256 columns still catches more on N(1,1) and |N(0,1)|, by 2 to 5 points. In fp32 it is also ahead on U(-1,1) and truncated N(0,1), by 4 to 5 points.
+- The same-input forms of the new limit catch more than the frozen form on most inputs, but less on |N(0,1)|. There the drift margin of 3 is wider than the frozen margin of 2.
+
+In this test B had no false alarm either. We rejected it because of the real model and the extra heavy-tail pairs, not because of this test.
+
+## Extra work in the kernel
+
+The full-row form of C needs no extra dot product. `x^2 . c2` takes the place of `|x| . cabs`, and the rest is there already.
+
+The 256-column form needs both dot products once per block, so 8 times at N = 2048. We did not build it. As an estimate we timed today's check on a weight with 256 columns, and multiplied its extra time by the number of blocks:
+
+| Size | Check today | 256-column blocks, estimate |
+|---|---|---|
+| bf16, 2048 | 1.07x to 1.08x | 1.8x to 2.0x |
+| bf16, 4096 | 1.04x to 1.08x | 1.5x to 1.6x |
+| fp16, 2048 | 1.05x to 1.06x | 1.6x to 2.0x |
+| fp32, 2048 | 1.02x | 1.07x |
+
+This is likely too high, because it counts some fixed costs of a launch once per block. A real kernel could do better, but 1.10x in bf16 looks hard to reach with 256 columns.
+
+The full-row form also met all three conditions in the final test, but it was not the choice we wrote down before the test. Its smallest gain was 0.6 points, on |N(0,1)| in fp16, which is within the noise.
+
+## Limits of these results
+
+- One GPU model, one kernel configuration, and simulated single bit flips. No real faulty GPU was used.
+- The final test covers size 2048 only. Sizes 1024 and 4096 and shapes with K different from N were checked with development seeds.
+- The calibration inputs |N(0,1)| and N(1e-6,1) are also two of the six test types, with other seeds.
+- Constant rows and extreme positive values can still give false alarms, as shown above.
