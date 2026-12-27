@@ -117,8 +117,8 @@ def test_zero_rows_and_zero_weights(dtype):
     assert _ratio(x, w, b, fault=ta.AccFault(3, col, 30, 1.0))[0] > 1
 
 
-# Not covered, because it is known to fail: fp16 values below about 3e-6, where fp16 has only a few steps
-# left. Clean ratios go over 1 there. See "Where the tight limit fails" in NOTES-better-limits.md.
+# Not covered here, because the formula fails: fp16 values below about 3e-6, where fp16 has only a few steps
+# left. Clean ratios go over 1 there, so the monitor uses the standard limit for such weights (see below).
 @pytest.mark.parametrize("dtype,size", [(torch.bfloat16, 1e30), (torch.bfloat16, 1e22), (torch.bfloat16, 1e-22),
                                         (torch.bfloat16, 1e-30), (torch.float16, 6e4), (torch.float16, 1e-2)])
 @pytest.mark.parametrize("where", ["x", "w"])
@@ -254,6 +254,85 @@ def test_refresh_follows_a_weight_update_in_place():
         m(_x())
     mon.flush()
     assert log.events == []
+
+
+def test_norms_from_fp32_sums_match_float64_for_weights_of_any_size():
+    """Columns of very large, very small, zero and normal weights in one matrix."""
+    w = _rand(300, 64, 3).double()
+    w[:, :20] *= torch.logspace(-37, 37, 20, dtype=torch.float64)
+    w[:, 30], w[:150, 31] = 0, w[:150, 31] * 1e-30
+    w = w.to(torch.bfloat16)
+    want = (w.double().square().sum(0) + 0.1 * w.double().sum(0) ** 2).sqrt()
+    got = ta.tight_norms(w.to(DEV)).double().cpu()
+    assert ((got - want).abs() <= 1e-3 * want).all(), (got / want)
+    assert ta.tight_sums(w.to(DEV), ta.column_sums(w.to(DEV))[0])[1] or ta.INTERPRET
+    plain = _rand(300, 64, 3).to(DEV, torch.bfloat16)
+    assert not ta.tight_sums(plain, ta.column_sums(plain)[0])[1]
+    exact = (plain.double().square().sum(0) + 0.1 * plain.double().sum(0) ** 2).sqrt()
+    assert ((ta.tight_norms(plain).double() - exact).abs() <= 1e-6 * exact).all()
+
+
+def test_refresh_follows_weights_whose_squares_overflow():
+    m = _net()
+    log, mon = _monitor(m)
+    with torch.no_grad():
+        for size in (1e25, 1e-25, 1.0):
+            m[2].weight.copy_(_rand(32, 48, 4) * size)
+            mon.refresh(m)
+            assert torch.equal(mon.state["2"]["cabs"], ta.tight_norms(m[2].weight))
+            assert torch.isfinite(mon.state["2"]["cabs"]).all() and (mon.state["2"]["cabs"] > 0).all()
+            m(_x())
+            mon.flush()
+            assert log.events == [] and mon.limits()["2"]["limit"] == "tight"
+
+
+@pytest.mark.parametrize("size", [1e-7, 3e-7, 1e-6, 3e-6])
+def test_tiny_fp16_weights_keep_the_standard_limit(size):
+    m = _net(torch.float16)
+    with torch.no_grad():
+        m[0].weight.copy_(_rand(48, 64, 5, torch.rand) * size)
+    log, mon = _monitor(m)
+    assert mon.limits()["0"] == {"limit": "standard", "calibrated": False, "threshold": 64.0}
+    assert mon.limits()["2"]["limit"] == "tight"
+    with torch.no_grad():
+        for s in range(20):
+            m(_x(torch.float16, s))
+        mon.flush()
+        assert log.events == []
+        mon.start_calibration()
+        for s in range(3):
+            m(_x(torch.float16, s))
+        mon.finish_calibration()
+        for s in range(3, 20):
+            m(_x(torch.float16, s))
+    mon.flush()
+    assert log.events == []
+
+
+def test_refresh_changes_the_limit_when_fp16_weights_become_tiny_or_normal():
+    m = _net(torch.float16)
+    log, mon = _monitor(m)
+    x, normal = _x(torch.float16), m[0].weight.detach().clone()
+    vec = mon.state["0"]["cabs"]
+    with torch.no_grad():
+        mon.start_calibration()
+        m(x)
+        mon.finish_calibration()
+        m(x)
+        for w, limit in ((normal * 1e-5, "standard"), (normal, "tight")):
+            m[0].weight.copy_(w)
+            with pytest.warns(UserWarning, match="0 changed so much.*" + limit):
+                mon.refresh(m)
+            assert mon.limits()["0"]["limit"] == limit and not mon.limits()["0"]["calibrated"]
+            assert mon.state["0"]["cabs"] is vec  # a captured graph still points to it
+            m(x)
+            mon.flush()
+            assert log.events == []
+        f = Fault("accumulator", "0", flat_index=33, bit=30, kfrac=1.0)
+        with FaultInjector(m, f):
+            m(x)
+    mon.flush()
+    assert {e.module_name for e in log.events} >= {"0"}
 
 
 def test_backward_checks_run_next_to_a_tight_forward_check():
@@ -436,6 +515,32 @@ def test_a_wrong_stored_checksum_is_reported():
         m(_x())
     with pytest.raises(CalibrationError, match="0: the stored checksum of input 7"):
         mon.finish_calibration()
+
+
+@gpu_only
+@pytest.mark.parametrize("limit", ["standard", "tight"])
+def test_calibration_from_a_graph_replay_sets_limits_with_a_warning(limit):
+    m = torch.nn.Sequential(torch.nn.Linear(256, 256)).to(DEV, torch.bfloat16)
+    x, log = _x(k=256, m=256), EventLog()
+    mon = ABFTMonitor(m, log, fused=True, limit=limit, tf32=False)
+    with torch.no_grad():
+        m(x)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            m(x)
+        mon.start_calibration()
+        g.replay()
+        with pytest.warns(UserWarning, match="did not verify 0. .*CUDA graph replay"):
+            limits = mon.finish_calibration()
+        assert set(limits) == {"0"} and mon.limits()["0"]["calibrated"]
+        g.replay()
+        mon.flush()
+        assert log.events == []
+        mon.start_calibration()  # without the graph the layer is verified, and there is no warning
+        m(x)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert mon.finish_calibration() == limits
 
 
 def test_a_nan_input_does_not_stop_the_calibration():

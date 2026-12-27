@@ -119,6 +119,9 @@ _tuned = {}
 TIGHT_MARGINS = (1.5, 3.0)
 TIGHT_SHARE = 0.1
 TIGHT_MAX_K = 4096
+# fp16 has only a few steps left for weights below about 3e-6, and clean multiplies then go over the
+# tight limit. A layer whose weights have a smaller root mean square than this keeps the standard limit.
+TIGHT_MIN_RMS = 5e-6
 TIGHT_GPUS = ("NVIDIA RTX A4000",)  # the GPU models it was tested on
 
 
@@ -638,13 +641,46 @@ def column_sums(w: torch.Tensor, tf32: bool = False) -> Tuple[torch.Tensor, torc
 
 
 @torch.no_grad()
+def tight_sums(w: torch.Tensor, c: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """(norms, flag): sqrt(c2 + 0.1 c^2) for each input, summed in fp32, and whether that is good enough.
+
+    c holds the fp32 column sums of w. flag is a 0-d bool tensor on the device, so many layers can be
+    read with one sync. In bf16 it is True if squares may have overflowed or vanished: then use
+    tight_norms(w). In fp16 that cannot happen, and it is True if the weights are too small for the
+    tight limit (see TIGHT_MIN_RMS).
+    """
+    if w.device.type == "cpu":
+        n2 = torch.linalg.vector_norm(w, 2, dim=0, dtype=torch.float64).float()
+    else:
+        n2 = torch.linalg.vector_norm(w, 2, dim=0, dtype=torch.float32)
+    norms = torch.hypot(n2, c * math.sqrt(TIGHT_SHARE)).contiguous()
+    if w.dtype == torch.float16:
+        return norms, n2.square().mean() < w.shape[0] * TIGHT_MIN_RMS ** 2
+    return norms, _unsafe(n2, norms).any()
+
+
+def _unsafe(n2: torch.Tensor, norms: torch.Tensor) -> torch.Tensor:
+    """Inputs whose sum of squares may have overflowed fp32, or lost terms below its smallest normal number."""
+    return ~torch.isfinite(norms) | (n2 < 1e-15)
+
+
+@torch.no_grad()
 def tight_norms(w: torch.Tensor) -> torch.Tensor:
     """sqrt(c2 + 0.1 c^2) for each input, in fp32: what the kernel needs for the tight limit.
 
-    It is summed in float64, so squares of large or tiny weights do not overflow or vanish.
+    Summed in fp32, which is much faster on a GPU and differs by about 2e-7. The inputs where squares of very large or very
+    small weights could overflow or vanish are summed again in float64.
     """
-    c2 = torch.linalg.vector_norm(w, 2, dim=0, dtype=torch.float64) ** 2
-    return (c2 + TIGHT_SHARE * w.sum(0, dtype=torch.float64) ** 2).sqrt().float().contiguous()
+    c = column_sums(w)[0]
+    norms, flag = tight_sums(w, c)
+    if w.dtype == torch.float16 or not flag:
+        return norms
+    n2 = torch.linalg.vector_norm(w, 2, dim=0, dtype=torch.float32)
+    i = _unsafe(n2, norms).nonzero()[:, 0]
+    part = w[:, i]
+    exact = torch.linalg.vector_norm(part, 2, dim=0, dtype=torch.float64) ** 2
+    norms[i] = (exact + TIGHT_SHARE * part.sum(0, dtype=torch.float64) ** 2).sqrt().float()
+    return norms
 
 
 def acc_ratio(part, exp, bound, bsum: float, babs: float, K: int, N: int,
