@@ -19,7 +19,7 @@ Yiheng Gao suggested dividing each row by its expected error. That does not find
 
 Up to size 2048 every output is compared with a float64 product from the CPU. The reference and the tolerance are made once per case and used for every GPU. The tolerance is the same as in 0.3.5.
 
-Above size 2048 the rows are ranked by their worst 64-column block sum, and the worst 32 rows are compared. A full reference at 4096 was tried first. With every dtype and pattern it made the warm-up 24 s longer with 20 CPU threads and 60 s longer with 4, and the rule was to stay under 30 s.
+Above size 2048 the rows are ranked by their worst 64-column block sum, and the worst 32 rows are compared. A full reference at 4096 was tried first. With every dtype and pattern it made the warm-up 24 s longer with 20 CPU threads and 60 s longer with 4, and the rule was to stay under 30 s. It costs some detection. With the same bf16 faults at size 4096, a full reference finds 99.7% of the sign flips and 95.7% of the mantissa flips, and the block ranking finds 97.7% and 90.0%. `FULL_VERIFY_SIZE` in `healthcheck.py` sets where it starts.
 
 Seconds in the warm-up, one A4000, Xeon E5-2630 v4, other jobs running on the machine:
 
@@ -63,4 +63,4 @@ What is still missed:
 
 Every dtype and pattern at sizes 1024, 2048 and 4096, with no fault: nothing was reported wrong with the Triton backend on an A4000 or with the torch backend on an Apple GPU.
 
-The torch backend on an A4000 passed at 2048 and 4096, but fails at some sizes in bf16. This is not new: 0.3.5 fails at the same sizes. With `--backend torch`, bf16 at sizes 1000, 1024, 1032 and 1280 is reported wrong on all three healthy GPUs we tried, because cuBLAS has a larger error there than fp32 accumulation with one rounding (rms 0.0020 to 0.0024 against 0.0017). Sizes 256, 512, 768, 1536 and 2048 pass. The default Triton backend is not affected. Not fixed here.
+The torch backend on an A4000 passed at 2048 and 4096, but fails at some sizes in bf16. This is not new: 0.3.5 fails at the same sizes. With `--backend torch`, bf16 at sizes 1000, 1024, 1032 and 1280 is reported wrong on all three healthy GPUs we tried (every pattern except `ones`, the same cases in both versions), because cuBLAS has a larger error there than fp32 accumulation with one rounding (rms 0.0020 to 0.0024 against 0.0017). Sizes 256, 512, 768, 1536 and 2048 pass. The default Triton backend is not affected. Not fixed here.
