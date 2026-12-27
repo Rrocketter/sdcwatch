@@ -4,7 +4,7 @@ Choices made while building 0.2.0, where the request left room, and what the GPU
 
 ## GPU run
 
-`scripts/run_v020_gpu_check.sh` ran on blpc1 on 2026-12-14: 3x RTX A4000 (GPUs 0, 1 and 3; GPU 2 was busy), driver 595.58.03, torch 2.15.0+cu132, Triton 3.9.0, Python 3.11, nvidia-ml-py installed.
+`scripts/run_v020_gpu_check.sh` ran on a shared lab server on 2026-12-14: 3x RTX A4000 (GPUs 0, 1 and 3; GPU 2 was busy), driver 595.58.03, torch 2.15.0+cu132, Triton 3.9.0, Python 3.11, nvidia-ml-py installed.
 
 - Test suite: 108 passed, none skipped. The first run found two failures, fixed since: the current-device bug below, and the default-inputs pin test.
 - Self-test, default options and every dtype and pattern: passed. The checksum caught the flip in all 18 dtype/pattern groups, and no other GPU was flagged.

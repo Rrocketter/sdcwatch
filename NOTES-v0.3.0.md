@@ -6,7 +6,7 @@ The request was all four roadmap items: cut the in-run monitor's cost, a burn-in
 
 ## GPU run
 
-`scripts/run_v030_gpu_check.sh` ran on blpc1 on 2026-12-15: 3x RTX A4000 (GPUs 0, 1 and 3; GPU 2 was busy with another user's job), driver 595.58.03, torch 2.15.0+cu132, Triton 3.9.0, Python 3.11, nvidia-ml-py installed. The host is a 2.2 GHz Xeon that was also running other jobs (load about 18 on 40 cores), which matters for host-bound numbers. Every step exited with code 0.
+`scripts/run_v030_gpu_check.sh` ran on a shared lab server on 2026-12-15: 3x RTX A4000 (GPUs 0, 1 and 3; GPU 2 was busy with another user's job), driver 595.58.03, torch 2.15.0+cu132, Triton 3.9.0, Python 3.11, nvidia-ml-py installed. The host is a 2.2 GHz Xeon that was also running other jobs (load about 18 on 40 cores), which matters for host-bound numbers. Every step exited with code 0.
 
 - Test suite: 145 passed, none skipped. The backward and attention tests pass on the GPU as well as on CPU.
 - Self-test, default options and every dtype and pattern: passed. The checksum caught the flip in all 18 groups. The lowest margin (flip ratio / limit) was 95.3x, for fp16 `small`, the same as 0.2.0.
@@ -48,7 +48,7 @@ The request was all four roadmap items: cut the in-run monitor's cost, a burn-in
 - Each cycle is a normal `run_check`, so all its tests apply. Default cycle length 5 minutes, sizes 1024, 2048 and 4096 in turn, every dtype and pattern.
 - Limits per size, set on the first clean cycle at that size. If that first cycle fails, the next cycle at that size calibrates again.
 - Exit codes: 1 on a failure, 130 when stopped with Ctrl-C or SIGTERM, else 0.
-- Stopping, tested on blpc1 with 3 GPU workers: Ctrl-C to the whole process group, SIGINT to the parent only, and SIGTERM to the parent only. Each ended in 1 to 3 s with exit code 130 and the summary, with no workers left and the GPU memory freed. Before the fix, SIGTERM to the parent left all three workers at 100% GPU until the end of their cycle, and a group Ctrl-C printed a traceback from each worker.
+- Stopping, tested on a shared lab server with 3 GPU workers: Ctrl-C to the whole process group, SIGINT to the parent only, and SIGTERM to the parent only. Each ended in 1 to 3 s with exit code 130 and the summary, with no workers left and the GPU memory freed. Before the fix, SIGTERM to the parent left all three workers at 100% GPU until the end of their cycle, and a group Ctrl-C printed a traceback from each worker.
 - When testing this from a script, start Python with the default SIGINT handler: bash starts background jobs of a non-interactive script with SIGINT ignored, and Python then ignores Ctrl-C too.
 - An unplanned 1 hour burn-in (the Ctrl-C test lost its ssh link before it sent the signal) ran 44 cycles on all three GPUs, about 3.6 million runs each, up to 83 C, with no failures.
 - A cycle runs a little longer than its budget (2:15 for a 2 minute cycle on the A4000s), because each cycle runs its own warm-up before the timed part.
