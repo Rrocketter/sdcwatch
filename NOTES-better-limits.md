@@ -354,3 +354,52 @@ The likely reason is that fp32 rounding errors average out over the outputs, so 
 In bf16 and fp16 the same check stayed at or below 0.72 for every one of these shapes. It also stayed at or below 0.66 for all ten tile configurations that sdcwatch can pick.
 
 So the fp32 formula must change before it is built, and the new fp32 formula needs its own test on seeds that no run has used. The fp32 results above belong to the old formula. TF32 has also not been confirmed: its coefficients differ from fp32 and were measured on development seeds only.
+
+## fp32 and TF32: later work
+
+This version keeps the old limit for fp32 and TF32. The fp32 formula fails on narrow layers, as shown above. A possible fix is to make a depend on N as well, for example a = 2.4e-7 + 6e-8 sqrt(K / N), with one more term for very large K. The square root fits the N = 1 column, but it is too small for K = 65536 with larger N. This formula is only a proposal. It has not been tested, and it needs its own test on new seeds.
+
+## Where a and b come from in real use
+
+They are fixed formulas in K and the dtype, and they ship with the code. Nothing measures them on the user's GPU. There are no extra runs, so there is nothing to cache, and a faulty GPU cannot change them.
+
+The earlier sections describe coefficients that were measured for each shape with 32 clean pairs. That was the first design. The formulas replaced it before the test on new seeds.
+
+The formulas have one weakness: they were fitted on one GPU model. Another model could round differently.
+
+The per-layer calibration of `ABFTMonitor` does run on the user's GPU. A fault that is present from the start could raise the limit there, so that step needs a trusted reference.
+
+## Problem, 2026-12-26: weights with a shared offset
+
+We found this on development seeds while preparing a test of narrow and wide layers. The bf16 and fp16 formula gives false alarms when the weights that belong to one input share an offset, so that they do not average to zero over the outputs. The benchmark could not show this, because it draws x and w from the same distribution. SmolLM2 did not show it either. Its largest clean error was 0.35 of the limit in bf16 and 0.18 in fp16.
+
+The likely reason is that such weights make the rounding errors of different outputs line up. The random term sqrt(x^2 . c2) assumes that they are independent. If x . c also happens to be small for a row, the limit is too tight.
+
+The fix we propose changes only the stored vector, so the kernel does the same work:
+
+```
+limit = 1.5 a |x . c| + 3 b sqrt(x^2 . (c2 + 0.1 c^2))
+```
+
+Largest clean error divided by the limit, over six kinds of x and eight kinds of w with offsets from 0.1 to 8 standard deviations. A value over 1 is a false alarm.
+
+| K | N | bf16, confirmed formula | bf16, proposed | fp16, confirmed formula | fp16, proposed |
+|---|---|---|---|---|---|
+| 8 | 4096 | 4.50 | 0.42 | 2.98 | 0.30 |
+| 64 | 4096 | 5.12 | 0.36 | 4.14 | 0.47 |
+| 1024 | 1024 | 2.07 | 0.51 | 2.50 | 0.62 |
+| 1024 | 32768 | 10.84 | 0.51 | 12.24 | 0.62 |
+| 4096 | 64 | 1.03 | 0.61 | 0.87 | 0.64 |
+| 4096 | 4096 | 5.60 | 0.61 | 5.69 | 0.65 |
+| 16384 | 1024 | 3.11 | 0.53 | 2.86 | 0.64 |
+
+On the six benchmark input types at sizes 1024 and 4096, the proposed formula caught at most 0.4 points less than the confirmed one. These are development runs with 2,000 faults each.
+
+The confirmed formula also failed for K = 4 and K = 8 on N(1,1) inputs, with scores up to 2.24. That matters for the backward check, where K can be the number of rows in the batch. The proposed formula was only tested at K = 8 in that range.
+
+The proposed formula is not confirmed. The test on new seeds above belongs to the formula without the c^2 term. The seeds reserved for the narrow and wide layers, 400,000,000 and up, have not been used.
+
+## Ideas for later
+
+- Subtract the expected drift instead of making the limit wider. This may help the full row on positive inputs.
+- Use 2 or 4 large column blocks, to find a middle point between cost and faults caught.
