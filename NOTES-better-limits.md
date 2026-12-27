@@ -393,7 +393,7 @@ Largest clean error divided by the limit, over six kinds of x and eight kinds of
 | 4096 | 4096 | 5.60 | 0.61 | 5.69 | 0.65 |
 | 16384 | 1024 | 3.11 | 0.53 | 2.86 | 0.64 |
 
-On the six benchmark input types at sizes 1024 and 4096, the proposed formula caught at most 0.4 points less than the confirmed one. These are development runs with 2,000 faults each.
+On the six benchmark input types at sizes 1024 and 4096, the proposed formula caught at most 0.6 points less than the confirmed one. These are development runs with 2,000 faults each.
 
 The confirmed formula also failed for K = 4 and K = 8 on N(1,1) inputs, with scores up to 2.24. That matters for the backward check, where K can be the number of rows in the batch. The proposed formula was only tested at K = 8 in that range.
 
