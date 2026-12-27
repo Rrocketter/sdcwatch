@@ -571,7 +571,7 @@ There were 0 false alarms in 768 clean multiplies per dtype. The largest clean d
 
 - The tight limit is used for forward checks in bf16 and fp16 with up to 4096 inputs. Backward checks, the store re-read, wider layers, fp32 and TF32 keep the standard limit. `limit_report()` prints the limit of every check.
 - On a GPU model other than the RTX A4000 the option prints a warning. `scripts/check_new_gpu.py` tests another GPU model. It took 54 seconds on the A4000, writes one JSON file and sends nothing.
-- With the option off, a test compares this version with 0.3.5: outputs, gradients, ratios, thresholds and events are bit-identical for bf16, fp16 and fp32. The check of the calibration is the one intended change. It adds an error when a layer was wrong during calibration.
+- With the option off, a test compares this version with 0.3.5: outputs, gradients, ratios, thresholds and events are bit-identical for bf16, fp16 and fp32. The check of the calibration is the one intended change. It makes calibration slower, and `finish_calibration()` can now raise an error. It also raises one if a layer's largest ratio came from a CUDA graph replay, because that output cannot be checked.
 - x^2 and c2 can overflow or underflow in fp32. The kernel keeps two scaled sums, and tests cover bf16 values from 1e-30 to 1e30 and fp16 values near its largest.
 
 **Kernel against Python copy.** The benchmark tables use a Python copy of the formula. We ran part 2 again on the same pairs and faults, and also judged each case with the limit inside the kernel (`--real-kernel`). They agreed on 48,627 of 48,635 verdicts. The 8 others were faults within 1.3% of the limit, such as 1.0017 against 0.9889. The two add up fp32 numbers in a different order. No rate moved by more than 0.3 points, and the kernel had 0 false alarms in 9,216 clean pairs. This is not a third confirmation, because the seeds were not new.
@@ -580,7 +580,7 @@ There were 0 false alarms in 768 clean multiplies per dtype. The largest clean d
 
 A GPU that is already faulty during calibration would set a wide limit and hide its own fault. Yiheng Gao found this problem in the health check. The monitor had it too.
 
-During calibration, the monitor now compares up to 32 rows of a layer's output with a float64 product on the CPU. It does this the first time, and again each time the layer sets a new largest clean ratio. It also compares the stored checksum, and rejects a ratio above 16 (more for the standard limit above K = 2048). If anything is wrong, `finish_calibration()` raises `CalibrationError`, names the layer and sets no limits.
+During calibration, the monitor now compares up to 32 rows of a layer's output with a float64 product on the CPU. It does this the first time, and again each time the layer sets a new largest clean ratio. It also compares the stored checksum, and rejects a ratio above 16 (more for the standard limit above K = 2048). The largest clean ratios we could make on purpose were 10.8 for the standard limit at K = 4096, where the bound is 22.6, and 8.6 for the tight limit. So the room is about a factor of two. If anything is wrong, `finish_calibration()` raises `CalibrationError`, names the layer and sets no limits.
 
 Tests inject three faults that are present in every multiply of a layer: a flipped sign bit, a flipped high mantissa bit and a stuck output column. All are reported, for the standard and the tight limit, for backward checks and for the unfused monitor.
 
@@ -609,7 +609,7 @@ Without calibration the tight limit gives many false alarms on the hard inputs. 
 
 ## Slowdown
 
-TinyGPT in bf16 against plain PyTorch on RTX A4000 cards. Each round ran 0.3.5, the option off and the option on after each other on the same card, for 2 to 4 rounds. The cells show the lowest and highest result.
+TinyGPT in bf16 against plain PyTorch on RTX A4000 cards. Each round ran 0.3.5, the option off and the option on after each other on the same card, for 2 to 4 rounds. The cells show the lowest and highest result. A few files of round 2 were written twice by mistake, by runs on two cards. The ranges include both.
 
 | | 0.3.5 | Option off | Option on |
 |---|---|---|---|
@@ -637,8 +637,11 @@ The medium training numbers vary a lot between runs, also in 0.3.5. We did not l
 - **dL/dW.** Real weight gradients of SmolLM2 gave up to 2.65 times the limit in bf16 and 3.92 times in fp16, with 8 and 14 false alarms in 1,420 multiplies. This is why backward checks keep the old limit.
 - **Offsets in both x and w.** When x has an offset and every output has weights with an offset of its own, the clean difference reached 5.75 times the limit in bf16 and 5.92 in fp16. This can also happen in a forward multiply. We did not see it in two language models. Calibration covers it if the calibration data shows it. Otherwise the option gives false alarms.
 
+- **Tiny fp16 values.** When nearly all weights of a layer are below about 3e-6, fp16 has only a few steps left for them, and clean multiplies go over the limit. With weights between 0 and 1e-6 at K = 64, N = 48, all 40 pairs were false alarms, up to 2.85 times the limit. At 3e-7 it was 7.33 times. At K = N = 1024 it starts at 3e-7. The same holds for tiny x, at smaller values. A test of ours found this, and we did not change the formula for it. Such weights are far smaller than those in normal models. The confirmation did not cover them.
+
 ## Before this can be the default
 
+- Training without the slowdown described above.
 - Runs on more GPU models. a and b come from one GPU model and one kernel configuration. So does the explanation of the drift: tensor cores cut low bits toward zero, so losses on positive inputs add up.
 - Runs on more language models, and on models that are not language models.
 - A fix for offsets in both x and w.

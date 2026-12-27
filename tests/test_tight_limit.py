@@ -117,6 +117,8 @@ def test_zero_rows_and_zero_weights(dtype):
     assert _ratio(x, w, b, fault=ta.AccFault(3, col, 30, 1.0))[0] > 1
 
 
+# Not covered, because it is known to fail: fp16 values below about 3e-6, where fp16 has only a few steps
+# left. Clean ratios go over 1 there. See "Where the tight limit fails" in NOTES-better-limits.md.
 @pytest.mark.parametrize("dtype,size", [(torch.bfloat16, 1e30), (torch.bfloat16, 1e22), (torch.bfloat16, 1e-22),
                                         (torch.bfloat16, 1e-30), (torch.float16, 6e4), (torch.float16, 1e-2)])
 @pytest.mark.parametrize("where", ["x", "w"])
@@ -465,6 +467,7 @@ def test_unfused_calibration_under_autocast_is_not_a_false_error():
 SCRIPT = """
 import hashlib, sys, torch
 from sdcwatch import ABFTMonitor, EventLog, Fault, FaultInjector, triton_abft as ta
+print(ta.__file__, file=sys.stderr)
 ta._pick_config = lambda *a, **k: ta.KernelConfig(64, 64, 32, 8, 4, 3)  # tuning may pick another one each time
 dev, h = torch.device("cuda"), hashlib.sha256()
 def add(t):
@@ -510,12 +513,16 @@ def test_with_the_option_off_results_are_bit_identical_to_0_3_5(tmp_path):
     old = subprocess.run(["git", "-C", root, "archive", "v0.3.5", "sdcwatch"], capture_output=True)
     if old.returncode:
         pytest.skip("needs a git clone with the tag v0.3.5")
-    subprocess.run(["tar", "-x", "-C", str(tmp_path)], input=old.stdout, check=True)
+    before, empty = tmp_path / "old", tmp_path / "empty"  # python -c imports from its own folder first
+    before.mkdir()
+    empty.mkdir()
+    subprocess.run(["tar", "-x", "-C", str(before)], input=old.stdout, check=True)
     out = {}
-    for where in (str(tmp_path), root):
+    for where in (str(before), root):
         env = dict(os.environ, PYTHONPATH=where)
-        r = subprocess.run([sys.executable, "-c", SCRIPT], capture_output=True, text=True, env=env, cwd=str(tmp_path))
+        r = subprocess.run([sys.executable, "-c", SCRIPT], capture_output=True, text=True, env=env, cwd=str(empty))
         assert r.returncode == 0, r.stderr[-2000:]
+        assert os.path.join(where, "sdcwatch", "triton_abft.py") in r.stderr  # it ran the version we meant
         out[where] = r.stdout
     a, b = out.values()
     assert a.count("checksum mismatch") >= 12 and len(a) > 5000
