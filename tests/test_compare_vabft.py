@@ -87,7 +87,7 @@ def test_full_row_rule_matches_the_notes():
     assert s[1:] == [float("inf"), 0.0]
 
 
-@pytest.mark.parametrize("flags", [["--full-row"], ["--full-row", "--fresh-seeds", "--dev-seeds"]])
+@pytest.mark.parametrize("flags", [["--full-row"], ["--full-row", "--fresh-seeds", "2", "--dev-seeds"]])
 def test_full_row_rule_needs_one_named_seed_set(monkeypatch, flags):
     monkeypatch.setattr("sys.argv", ["compare_vabft.py", *flags])
     with pytest.raises(SystemExit):

@@ -437,6 +437,30 @@ With random inputs, the size of the offset matters. In the forward direction, th
 
 When the errors of all outputs line up, the limit must cover about N times the error of one output. The c^2 part gives 3 sqrt(share) times b in that case. A share of 0.1 gives 0.95 b, 0.03 gives 0.52 b and 0.3 gives 1.64 b. b is already the largest error seen for one output, so 0.1 is the smallest round value that covers it. For offsets in w alone, 0.03 left a largest score of 0.70, and 0.1 left 0.42. A share of 0.3 lowered it to 0.25, but it caught up to 1.4 points fewer faults than the confirmed formula, against 0.6 points for 0.1.
 
+## Second confirmation, written before the test ran
+
+The new limit will be an option that is off by default. It covers forward multiplies in bf16 and fp16 with K up to 4096. Everything else keeps the old limit. This test covers that scope and nothing more.
+
+```
+limit = 1.5 a |x . c| + 3 b sqrt(x^2 . (c2 + 0.1 c^2)) + eps32 sqrt(K + N) sum|bias|
+```
+
+a and b are the bf16 and fp16 formulas in the table above. Nothing is calibrated in this test.
+
+**Part 1, shapes and offsets** (`benchmarks/check_shapes.py --final-test`, seeds 400,000,000 and up):
+
+- K = 1024 and 4096 with N = 1, 8, 64 and 256. K = 64 with N = 4096. K = 1, 4 and 8 with N = 1, 64 and 4096.
+- All six input types, 40 clean pairs each, with no bias, a normal bias and a constant bias. One row of x is zero in the runs with a bias.
+- Offsets in w only, from 0.1 to 10 times the spread of the weights, with three kinds of x that average to zero.
+- Offsets in both x and w. The offset in w is 0.03, 0.07 or 0.14 times the spread, with five kinds of x.
+- The pairs take turns over the ten tile configurations. That gives 22,680 clean pairs per dtype.
+
+**Limit of part 1:** 0.14 is the largest offset of one output that we found in the forward weights of SmolLM2-360M. With larger offsets in both x and w the limit is known to fail, as shown above. Two input types, N(1,1) and |N(0,1)|, do have a larger offset in w, but it is the same for every output, so the outputs do not cancel.
+
+**Part 2, the first confirmation again** (`--fresh-seeds 2`, seeds 500,000,000 and up): sizes 1024, 2048 and 4096, six input types, 256 clean pairs and 2,000 faults each. SmolLM2-360M uses layers 6, 14, 22 and 30 and test windows 200 to 247. No earlier run used these layers or this text.
+
+**Pass rules:** 0 false alarms in both parts, and no drop of more than 1 point against the current limit in part 2, for any input type, size or dtype, or for SmolLM2 as a whole. A gain whose 95% interval includes zero is reported as "no clear change". The test runs once. If it fails, the new limit stays in the benchmark and is not built.
+
 ## Ideas for later
 
 - Subtract the expected drift instead of making the limit wider. This may help the full row on positive inputs.

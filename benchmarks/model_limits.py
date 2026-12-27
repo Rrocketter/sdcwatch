@@ -98,7 +98,7 @@ def main():
         for wi, ids in enumerate(text["test"]):
             for name, c in cases(ids):
                 coef, em, fro = syn[c.m, c.k, c.n]
-                terms, (tf, tb) = c.terms(), c.bounds()
+                terms, full, (tf, tb) = c.terms(), c.full_terms(), c.bounds()
 
                 def measure(part, row=slice(None)):
                     ratio, e, eb = c.diffs(part, row)  # noqa: B023
@@ -106,7 +106,7 @@ def main():
                     new = [float(q.max()) for q in cv.new_scores(e, eb, hit, coef).values()]  # noqa: B023
                     return [float(ratio.max()), float(ratio.max()) / fro, float((eb / (em[0] * tb[row])).max()),  # noqa: B023
                             float((e / (em[1] * tf[row])).max()),  # noqa: B023
-                            float(cv.full_row_score(e, hit["C full"], dt, c.k).max()),  # noqa: B023
+                            float(cv.full_row_score(e, (full[0][row], full[1][row]), dt, c.k).max()),  # noqa: B023
                             *new, *(v / (cv.NEW_SAME * scale[name, f]) for f, v in zip(terms, new))]  # noqa: B023
 
                 rec = {"clean": measure(c.part), "faults": []}

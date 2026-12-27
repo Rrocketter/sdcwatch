@@ -27,9 +27,10 @@ New rules (--new-rules), candidates for sdcwatch. limit = Ma a (drift term) + Mb
   set once and then used on everything. Ma and Mb are the margins in NEW_MARGINS.
   "same input" uses the same split, scaled to 3x the noise of the inputs it then checks.
 
-Full-row rule (--full-row), the form that sdcwatch is meant to use: "new C full" with coefficients
+Full-row rule (--full-row): "new C full" with c2 + 0.1 c^2 in place of c2, and with coefficients
 that come from a formula in K and the dtype (full_row_coefficients), so nothing is calibrated.
---fresh-seeds uses seeds that were first used to confirm this rule. They are drawn on the device.
+--fresh-seeds 1 and 2 are the seeds of the two tests that confirm this rule, drawn on the device. The first
+test ran without the c^2 part (commit cf8865c).
 
 e_max for V-ABFT is calibrated as in section 3.6 of the paper: positive |N(1,1)| inputs,
 the largest |E| / |checksum| over all rows, plus 20%. Calibration, clean and fault runs
@@ -85,7 +86,9 @@ FULL_MARGINS = (1.5, 3.0)  # (Ma, Mb) of the full-row rule
 NEW_SAME = 3.0        # margin of the same-input form
 NEW_CALIBRATION = 32  # pairs of each kind
 FULL_RULE = "new limit, full row"
-FRESH_SEEDS = 300_000_000  # added to every seed by --fresh-seeds
+FULL_SHARE = 0.1  # the share of c^2 in the random term of the full-row rule
+FRESH_SEEDS = 300_000_000  # seeds from here on are drawn on the device
+FRESH_SETS = {1: 300_000_000, 2: 500_000_000}  # added to every seed by --fresh-seeds
 DEV_SEEDS = 80_000_000  # added to every seed by --dev-seeds, so nothing overlaps with the final test
 BITS = [("sign", range(31, 32)), ("exponent", range(23, 31)),
         ("mantissa, high 7", range(16, 23)), ("mantissa, low 16", range(16))]
@@ -210,6 +213,11 @@ class Case:
         return {"B 256": tuple(torch.stack(t, 1) for t in zip(*b)), "B full": limit_terms(self.x, self.w),
                 "C 256": (self.exp_b.abs(), q.sqrt()), "C full": (self.exp.abs(), q.sum(1).sqrt())}
 
+    def full_terms(self):
+        """(drift term, random term) of the full-row rule, per row."""
+        w = self.w.float()
+        return self.exp.abs(), (self.xf ** 2 @ ((w ** 2).sum(0) + FULL_SHARE * w.sum(0) ** 2)).sqrt()
+
     def fault(self, row, col, bit, frac):
         """(partial sums of the hit row, did the stored output change?)"""
         if self.backend == "triton":
@@ -247,7 +255,7 @@ def full_row_coefficients(dt, k):
 
 
 def full_row_score(e, terms, dt, k):
-    """|difference| / limit per row for the full-row rule. terms is Case.terms()["C full"]."""
+    """|difference| / limit per row for the full-row rule. terms is Case.full_terms()."""
     (a, b), (ma, mb) = full_row_coefficients(dt, k), FULL_MARGINS
     q = e / (ma * a * terms[0] + mb * b * terms[1] + 1e-30)
     return torch.where(torch.isfinite(q), q, torch.full_like(q, float("inf")))
@@ -294,7 +302,7 @@ def run_size(size, a, dt, dev):
     rules = RULES + [PAPER_RULE] if dt == torch.float32 else RULES
     rules = rules + NEW_RULES if a.new_rules else rules
     rules = rules + [FULL_RULE] if a.full_row else rules
-    off = FRESH_SEEDS if a.fresh_seeds else DEV_SEEDS if a.dev_seeds else 0
+    off = FRESH_SETS[a.fresh_seeds] if a.fresh_seeds else DEV_SEEDS if a.dev_seeds else 0
     # --- calibration: e_max for V-ABFT, one frozen limit for sdcwatch
     em = em_b = 0.0
     for s in range(a.emax_pairs):
@@ -342,7 +350,7 @@ def run_size(size, a, dt, dev):
                     largest[k] = max(largest[k], same[k] / NEW_SAME)
 
             if a.full_row:
-                full = [c.terms()["C full"] for c in group]
+                full = [c.full_terms() for c in group]
                 full_largest = max(full_largest, *(float(full_row_score(e, t, dt, size).max())
                                                    for (_, e, _), t in zip(clean, full)))
 
@@ -433,7 +441,7 @@ def main():
     ap.add_argument("--emax-pairs", type=int, default=100, help="each pair gives one trial per row")
     ap.add_argument("--new-rules", action="store_true", help="also judge with the candidate sdcwatch limit")
     ap.add_argument("--full-row", action="store_true", help="also judge with the full-row limit")
-    ap.add_argument("--fresh-seeds", action="store_true", help="use the seeds that confirm the full-row limit")
+    ap.add_argument("--fresh-seeds", type=int, choices=FRESH_SETS, help="use the seeds of a test that confirms the full-row limit")
     ap.add_argument("--dev-seeds", action="store_true", help="use development seeds, not the final ones")
     ap.add_argument("--final-test", action="store_true", help="allow the new rules on the final seeds (one time)")
     ap.add_argument("--out", help="write OUT.json and OUT.md")
