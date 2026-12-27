@@ -214,3 +214,143 @@ The drift margin is 1.5. In the first final test the full row used 2. Developmen
 - We stop if there is any false alarm, or if the full row catches over 1 point less than the current limit on any input type, in any dtype and at any size.
 - On N(1,1) and |N(0,1)| it should catch more than the current limit. If the 95% interval of the difference includes zero, we report "no clear change" and not a win. The interval is Newcombe's, which treats the two rates as independent.
 - The test runs once. Each input type runs as its own process, with the same seeds as one long run.
+
+## Result on the new seeds
+
+The full row passed on 2026-12-26. All 57 parts ran once from commit cf8865c with no local changes, and all exited with code 0. The run took 6.5 minutes on three RTX A4000 GPUs in a shared lab server.
+
+- There were no false alarms on 13,824 synthetic clean pairs. The largest clean error was 0.67 of the limit.
+- No input type lost faults. The smallest change was +1.1 points.
+- N(1,1) improved in every dtype and at every size.
+- |N(0,1)| improved in bf16 and fp32 at every size, and in fp16 at 1024. In fp16 at 2048 and 4096 there was no clear change.
+- V-ABFT with 256 columns still catches many more faults than the full row on N(1,1) and |N(0,1)|. It also catches more in fp32 on every input type except heavy tails.
+- V-ABFT with the full row had false alarms in fp32 on U(-1,1) and truncated N(0,1), at sizes 2048 and 4096. V-ABFT here is our own implementation of the method by Yiheng Gao and co-authors (arXiv 2602.08043).
+
+Each cell shows the visible faults caught, then the clean pairs with a false alarm.
+
+### bf16, size 1024
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1049 visible) | 93.7%, 0/256 | 95.6%, 0/256 | +1.9 (-0.0 to +3.9), no clear change | 83.2%, 0/256 | 89.2%, 0/256 |
+| N(1,1) (969 visible) | 79.3%, 0/256 | 87.5%, 0/256 | +8.3 (+5.0 to +11.5) | 87.5%, 0/256 | 97.3%, 0/256 |
+| U(-1,1) (1035 visible) | 94.5%, 0/256 | 96.7%, 0/256 | +2.2 (+0.5 to +4.0) | 91.6%, 0/256 | 94.5%, 0/256 |
+| truncated N(0,1) (1020 visible) | 94.6%, 0/256 | 96.0%, 0/256 | +1.4 (-0.5 to +3.2), no clear change | 91.2%, 0/256 | 94.0%, 0/256 |
+| \|N(0,1)\| (945 visible) | 71.0%, 0/256 | 87.3%, 0/256 | +16.3 (+12.7 to +19.9) | 89.5%, 0/256 | 96.6%, 0/256 |
+| heavy tail (t3) (1051 visible) | 90.7%, 0/256 | 95.5%, 0/256 | +4.9 (+2.7 to +7.1) | 69.4%, 0/256 | 79.0%, 0/256 |
+
+### bf16, size 2048
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1047 visible) | 88.3%, 0/256 | 91.7%, 0/256 | +3.3 (+0.8 to +5.9) | 67.2%, 0/256 | 82.5%, 0/256 |
+| N(1,1) (976 visible) | 62.8%, 0/256 | 70.8%, 0/256 | +8.0 (+3.8 to +12.1) | 71.0%, 0/256 | 89.8%, 0/256 |
+| U(-1,1) (1032 visible) | 89.3%, 0/256 | 91.3%, 0/256 | +1.9 (-0.6 to +4.5), no clear change | 78.0%, 0/256 | 89.2%, 0/256 |
+| truncated N(0,1) (1012 visible) | 88.4%, 0/256 | 91.5%, 0/256 | +3.1 (+0.4 to +5.7) | 76.1%, 0/256 | 88.3%, 0/256 |
+| \|N(0,1)\| (937 visible) | 61.6%, 0/256 | 74.2%, 0/256 | +12.6 (+8.4 to +16.7) | 77.5%, 0/256 | 93.1%, 0/256 |
+| heavy tail (t3) (1049 visible) | 78.0%, 0/256 | 92.8%, 0/256 | +14.8 (+11.8 to +17.7) | 51.3%, 0/256 | 68.7%, 0/256 |
+
+### bf16, size 4096
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1037 visible) | 79.5%, 0/256 | 84.0%, 0/256 | +4.5 (+1.2 to +7.9) | 59.6%, 0/256 | 73.1%, 0/256 |
+| N(1,1) (982 visible) | 46.9%, 0/256 | 52.7%, 0/256 | +5.8 (+1.4 to +10.2) | 55.0%, 0/256 | 83.4%, 0/256 |
+| U(-1,1) (1027 visible) | 81.0%, 0/256 | 85.3%, 0/256 | +4.3 (+1.0 to +7.5) | 67.6%, 0/256 | 82.5%, 0/256 |
+| truncated N(0,1) (1020 visible) | 79.3%, 0/256 | 83.8%, 0/256 | +4.5 (+1.1 to +7.9) | 64.9%, 0/256 | 79.5%, 0/256 |
+| \|N(0,1)\| (949 visible) | 49.1%, 0/256 | 58.1%, 0/256 | +9.0 (+4.5 to +13.4) | 62.6%, 0/256 | 87.2%, 0/256 |
+| heavy tail (t3) (1042 visible) | 69.7%, 0/256 | 84.1%, 0/256 | +14.4 (+10.8 to +17.9) | 32.5%, 0/256 | 57.1%, 0/256 |
+
+### fp16, size 1024
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1219 visible) | 83.7%, 0/256 | 85.0%, 0/256 | +1.3 (-1.6 to +4.2), no clear change | 63.9%, 0/256 | 70.0%, 0/256 |
+| N(1,1) (1158 visible) | 58.9%, 0/256 | 68.0%, 0/256 | +9.1 (+5.1 to +12.9) | 68.0%, 0/256 | 78.8%, 0/256 |
+| U(-1,1) (1206 visible) | 79.3%, 0/256 | 82.3%, 0/256 | +3.0 (-0.2 to +6.1), no clear change | 70.6%, 0/256 | 74.9%, 0/256 |
+| truncated N(0,1) (1210 visible) | 80.7%, 0/256 | 83.0%, 0/256 | +2.3 (-0.8 to +5.4), no clear change | 69.8%, 0/256 | 75.3%, 0/256 |
+| \|N(0,1)\| (1162 visible) | 56.6%, 0/256 | 64.9%, 0/256 | +8.3 (+4.3 to +12.2) | 67.5%, 0/256 | 78.0%, 0/256 |
+| heavy tail (t3) (1208 visible) | 80.0%, 0/256 | 85.0%, 0/256 | +5.0 (+1.9 to +8.0) | 53.0%, 0/256 | 61.8%, 0/256 |
+
+### fp16, size 2048
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1228 visible) | 75.5%, 0/256 | 76.9%, 0/256 | +1.4 (-2.0 to +4.8), no clear change | 52.1%, 0/256 | 64.3%, 0/256 |
+| N(1,1) (1164 visible) | 46.1%, 0/256 | 55.9%, 0/256 | +9.8 (+5.7 to +13.8) | 55.9%, 0/256 | 72.3%, 0/256 |
+| U(-1,1) (1201 visible) | 72.4%, 0/256 | 75.9%, 0/256 | +3.5 (-0.0 to +7.0), no clear change | 62.5%, 0/256 | 71.9%, 0/256 |
+| truncated N(0,1) (1215 visible) | 72.2%, 0/256 | 75.4%, 0/256 | +3.2 (-0.3 to +6.7), no clear change | 60.0%, 0/256 | 69.0%, 0/256 |
+| \|N(0,1)\| (1137 visible) | 52.2%, 0/256 | 55.0%, 0/256 | +2.8 (-1.3 to +6.9), no clear change | 58.5%, 0/256 | 74.8%, 0/256 |
+| heavy tail (t3) (1210 visible) | 71.2%, 0/256 | 78.5%, 0/256 | +7.4 (+3.9 to +10.8) | 38.8%, 0/256 | 53.6%, 0/256 |
+
+### fp16, size 4096
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1240 visible) | 66.2%, 0/256 | 68.4%, 0/256 | +2.2 (-1.5 to +5.9), no clear change | 44.0%, 0/256 | 55.6%, 0/256 |
+| N(1,1) (1157 visible) | 38.9%, 0/256 | 43.4%, 0/256 | +4.5 (+0.5 to +8.5) | 43.6%, 0/256 | 67.8%, 0/256 |
+| U(-1,1) (1209 visible) | 63.9%, 0/256 | 68.9%, 0/256 | +5.0 (+1.2 to +8.7) | 51.7%, 0/256 | 64.2%, 0/256 |
+| truncated N(0,1) (1224 visible) | 61.9%, 0/256 | 67.3%, 0/256 | +5.4 (+1.6 to +9.2) | 50.3%, 0/256 | 62.3%, 0/256 |
+| \|N(0,1)\| (1145 visible) | 43.3%, 0/256 | 44.5%, 0/256 | +1.1 (-2.9 to +5.2), no clear change | 46.6%, 0/256 | 67.7%, 0/256 |
+| heavy tail (t3) (1218 visible) | 60.4%, 0/256 | 69.7%, 0/256 | +9.3 (+5.5 to +13.0) | 24.5%, 0/256 | 45.5%, 0/256 |
+
+### fp32, size 1024
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1924 visible) | 56.4%, 0/256 | 59.5%, 0/256 | +3.1 (-0.1 to +6.2), no clear change | 60.2%, 0/256 | 62.3%, 0/256 |
+| N(1,1) (1934 visible) | 50.3%, 0/256 | 58.2%, 0/256 | +8.0 (+4.8 to +11.1) | 59.0%, 0/256 | 62.3%, 0/256 |
+| U(-1,1) (1946 visible) | 55.9%, 0/256 | 59.0%, 0/256 | +3.2 (+0.1 to +6.3) | 63.3%, 0/256 | 64.0%, 0/256 |
+| truncated N(0,1) (1944 visible) | 55.4%, 0/256 | 58.2%, 0/256 | +2.8 (-0.3 to +5.9), no clear change | 63.8%, 0/256 | 64.6%, 0/256 |
+| \|N(0,1)\| (1939 visible) | 49.1%, 0/256 | 58.2%, 0/256 | +9.1 (+5.9 to +12.2) | 60.0%, 0/256 | 62.9%, 0/256 |
+| heavy tail (t3) (1926 visible) | 54.5%, 0/256 | 59.8%, 0/256 | +5.2 (+2.1 to +8.4) | 53.4%, 0/256 | 54.8%, 0/256 |
+
+### fp32, size 2048
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1926 visible) | 54.2%, 0/256 | 57.4%, 0/256 | +3.2 (+0.1 to +6.3) | 58.0%, 0/256 | 58.8%, 0/256 |
+| N(1,1) (1930 visible) | 46.5%, 0/256 | 54.9%, 0/256 | +8.4 (+5.2 to +11.5) | 55.6%, 0/256 | 61.7%, 0/256 |
+| U(-1,1) (1922 visible) | 51.6%, 0/256 | 56.2%, 0/256 | +4.6 (+1.5 to +7.8) | 62.6%, 224/256 | 62.6%, 0/256 |
+| truncated N(0,1) (1935 visible) | 51.9%, 0/256 | 56.8%, 0/256 | +4.9 (+1.8 to +8.0) | 62.8%, 101/256 | 62.6%, 0/256 |
+| \|N(0,1)\| (1933 visible) | 45.5%, 0/256 | 54.5%, 0/256 | +8.9 (+5.8 to +12.1) | 56.2%, 0/256 | 61.3%, 0/256 |
+| heavy tail (t3) (1929 visible) | 51.6%, 0/256 | 56.5%, 0/256 | +4.9 (+1.7 to +8.0) | 50.4%, 0/256 | 52.7%, 0/256 |
+
+### fp32, size 4096
+
+| Inputs | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns |
+|---|---|---|---|---|---|
+| N(1e-6,1) (1920 visible) | 49.3%, 0/256 | 55.5%, 0/256 | +6.1 (+3.0 to +9.3) | 56.7%, 0/256 | 59.3%, 0/256 |
+| N(1,1) (1929 visible) | 43.1%, 0/256 | 51.5%, 0/256 | +8.4 (+5.2 to +11.5) | 52.6%, 0/256 | 61.6%, 0/256 |
+| U(-1,1) (1931 visible) | 49.5%, 0/256 | 52.8%, 0/256 | +3.3 (+0.2 to +6.5) | 61.5%, 256/256 | 61.9%, 0/256 |
+| truncated N(0,1) (1945 visible) | 49.2%, 0/256 | 52.3%, 0/256 | +3.2 (+0.0 to +6.3) | 61.8%, 256/256 | 62.1%, 0/256 |
+| \|N(0,1)\| (1931 visible) | 42.7%, 0/256 | 51.4%, 0/256 | +8.7 (+5.6 to +11.8) | 52.3%, 0/256 | 61.7%, 0/256 |
+| heavy tail (t3) (1916 visible) | 48.4%, 0/256 | 55.3%, 0/256 | +6.8 (+3.7 to +10.0) | 46.7%, 0/256 | 51.7%, 0/256 |
+
+### SmolLM2-360M, layers 5, 13, 21 and 29, test windows 100 to 147
+
+| dtype | Current limit | New limit, full row | Change (95% interval) | V-ABFT, full row | V-ABFT, 256 columns | Largest clean error / limit |
+|---|---|---|---|---|---|---|
+| bf16 (768 visible) | 86.2%, 0/768 | 95.6%, 0/768 | +9.4 (+6.5 to +12.3) | 65.6%, 0/768 | 76.8%, 0/768 | 0.28 |
+| fp16 (930 visible) | 72.4%, 0/768 | 79.2%, 0/768 | +6.9 (+3.0 to +10.7) | 45.3%, 0/768 | 55.8%, 0/768 | 0.18 |
+| fp32 (1458 visible) | 52.9%, 0/768 | 59.3%, 0/768 | +6.4 (+2.8 to +10.0) | 53.6%, 0/768 | 56.3%, 0/768 | 0.42 |
+
+## Correction, 2026-12-26: the fp32 formula is wrong for narrow layers
+
+The section above says that N had almost no effect. That is true for bf16 and fp16. It is not true for fp32. We found this on development seeds while the test was running, before we saw its results. The test could not show it, because its matrices are square and the SmolLM2 layers are nearly so.
+
+This table shows the largest clean error in fp32 on |N(0,1)| inputs, divided by the drift part of the limit. A value over 1 is a false alarm, or very close to one.
+
+| K | N = 1 | N = 16 | N = 64 | N = 128 | N = 256 | N = 512 |
+|---|---|---|---|---|---|---|
+| 64 | 1.31 | 0.64 | 0.60 | 0.59 | 0.63 | 0.62 |
+| 1024 | 4.78 | 1.82 | 1.06 | 0.77 | 0.56 | 0.56 |
+| 4096 | 9.96 | 2.61 | 2.05 | 1.57 | 1.04 | 0.76 |
+| 16384 | 20.13 | 6.23 | 4.40 | 2.59 | 2.09 | 1.31 |
+| 65536 | 41.70 | 15.89 | 12.96 | 9.71 | 7.55 | 6.50 |
+
+The likely reason is that fp32 rounding errors average out over the outputs, so a layer with few outputs keeps more of them. We have not tested that explanation.
+
+In bf16 and fp16 the same check stayed at or below 0.72 for every one of these shapes. It also stayed at or below 0.66 for all ten tile configurations that sdcwatch can pick.
+
+So the fp32 formula must change before it is built, and the new fp32 formula needs its own test on seeds that no run has used. The fp32 results above belong to the old formula. TF32 has also not been confirmed: its coefficients differ from fp32 and were measured on development seeds only.
