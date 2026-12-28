@@ -169,6 +169,8 @@ A CUDA error before the kernel has ever run on a GPU counts as a fault only if a
 
 After the fallback the check uses fp32, the default of the torch backend, and the note says so. fp32 does not use the tensor cores. `--dtype bf16` does.
 
+**Test results.** With PyTorch 2.15.0 on A4000s: 330 tests passed and 2 were skipped, and 150 passed with three GPUs visible. A burn-in with every dtype and pattern on three GPUs passed (3 cycles, 370,000 runs). With each of 2.8.0 to 2.14.1, the test files that use the kernel gave 205 passed and 1 skipped, including the tests of the in-run monitor, which uses the same kernel. They ran just before the last fixes to the error handling. After those, the default check and a check of every dtype and pattern passed on every version. With 2.1.0, 66 of these tests fail, because they call the Triton kernel, or fp16 on the CPU, directly. The fused in-run monitor does not work there.
+
 Tested for real on A4000s: the compile error (2.1.0), the fp16 error on the CPU (2.1.0), out of memory (a memory cap for the test process) and a GPU that gives no answer (one worker process was frozen while the other GPU went on). ECC errors and illegal memory accesses were not caused on purpose. Their tests use the error texts of the CUDA driver.
 
 ## Known limits
