@@ -580,29 +580,29 @@ There were 0 false alarms in 768 clean multiplies per dtype. The largest clean d
 
 A GPU that is already faulty during calibration would set a wide limit and hide its own fault. Yiheng Gao found this problem in the health check. The monitor had it too.
 
-During calibration, the monitor now compares up to 32 rows of a layer's output with a float64 product on the CPU. It does this the first time, and again when the layer's clean ratio rises to more than 1.25 times the last checked one. It also compares the stored checksum, and rejects a ratio above 16 (more for the standard limit above K = 2048). The largest clean ratios we could make on purpose were 10.8 for the standard limit at K = 4096, where the bound is 22.6, and 8.6 for the tight limit. So the room is about a factor of two. If anything is wrong, `finish_calibration()` raises `CalibrationError`, names the layer and sets no limits.
+During calibration, the monitor now compares up to 32 rows of a layer's output with a float64 product on the CPU. It does this the first time, and again whenever the layer's clean ratio rises above the last checked one. It also compares the stored checksum, and rejects a ratio above 16 (more for the standard limit above K = 2048). The largest clean ratios we could make on purpose were 10.8 for the standard limit at K = 4096, where the bound is 22.6, and 8.6 for the tight limit. So the room is about a factor of two. If anything is wrong, `finish_calibration()` raises `CalibrationError`, names the layer and sets no limits.
 
 Tests inject three faults that are present in every multiply of a layer: a flipped sign bit, a flipped high mantissa bit and a stuck output column. All are reported, for the standard and the tight limit, for backward checks and for the unfused monitor.
 
-This check does not see everything. It looks at a sample of the rows, and it accepts errors as large as the rounding errors we measured. A small fault that is always there can still pass. The health check had the same gap: Yiheng Gao found a sign flip there whose row ranked about 274th of 2048, and 0.3.6 checks every row for that reason. The monitor still checks 32 rows, because its layers and batches can be much larger. A fault that starts during calibration can also raise a limit by up to 1.25 times without being seen.
+This check does not see everything. It looks at a sample of the rows, and it accepts errors as large as the rounding errors we measured. A small fault that is always there can still pass. The health check had the same gap: Yiheng Gao found a sign flip there whose row ranked about 274th of 2048, and 0.3.6 checks every row for that reason.
+
+**Known limit, for later.** The monitor still checks only 32 rows during calibration, because its layers and batches can be much larger. So it can miss a fault like the one Yiheng Gao found, and that fault can then widen the limit of its own layer.
 
 **Time.** Calibration takes 8 steps with SmolLM2-360M (225 layers, 900 checks per step, forward and backward). The first version took 36 s in bf16, 52 s in fp16 and 45 s in fp32 with 2 CPU threads. The same steps take about 2.5 s without calibration. Now, with the standard limit, on a server with other jobs:
 
 | CPU threads | bf16 | fp16 | fp32 |
 |---|---|---|---|
-| 2 | 8.8 to 9.4 s | 8.0 to 9.0 s | 15.1 to 16.3 s |
-| 8 | 7.6 to 8.5 s | 7.3 to 7.5 s | 11.2 to 12.2 s |
-| 20 | 8.6 to 13.0 s | 11.4 to 13.7 s | 13.8 to 19.3 s |
+| 2 | 9.5 to 9.7 s | 8.4 to 8.6 s | 13.5 to 13.6 s |
+| 8 | 7.7 to 7.8 s | 7.1 to 7.3 s | 11.4 to 12.5 s |
 
-These are two runs each. The server has 20 cores and about 20 were in use, so 20 threads compete with other jobs, and that is slower. The first version took 17 to 18 s there in bf16 and fp16.
+These are two runs each, with other jobs on the server, some of them our own tests. In an earlier session, when the server was busier, almost the same code took 11 to 13 s in bf16, 10 to 12 s in fp16 and 14 to 20 s in fp32.
 
-With the tight limit and 8 threads it took 8.1 s in bf16 and 8.6 s in fp16, and Pythia-410M took 4.8 s and 4.5 s. This happens once per calibration, also with the option off. Three things made it faster:
+With the tight limit and 8 threads it took 8.1 s in bf16 and 8.6 s in fp16, and Pythia-410M took 4.8 s and 4.5 s. Those four were timed with the 1.25 rule described below, so they are a little low now. This happens once per calibration, also with the option off. Two things made it faster:
 
 - The first pass is an fp32 product on the CPU with half of the tolerance. Its own rounding error is far below the other half. Only outputs that do not pass get the exact float64 check. In 1,680 cases, 994 of them wrong and some close to the tolerance, the verdicts were the same as before.
 - The CPU works on the whole weight matrix in its own memory layout, with fewer copies.
-- A layer is checked again only when its ratio rises by more than 1.25 times. This is the one thing that was given up. Without it, bf16 and fp16 take 10 to 13 s and fp32 14 to 20 s.
 
-bf16 and fp16 are below 10 s with 2 and 8 threads, but not always with 20 on the busy server. fp32 is still above 10 s. What is left is mostly the copy of the weights and two products per check. Getting below 10 s would mean checking fewer layers, or not checking the backward multiplies during calibration.
+Checking a layer again only when its ratio rises by more than 1.25 times was tried too. It was taken out, because a fault that starts during calibration could then widen a limit without being seen.
 
 **Whole-model runs.** After calibration on 8 windows, 16 other windows gave 0 false alarms in 14,400 checks per dtype with SmolLM2 (bf16, fp16 and fp32) and 0 in 6,208 per dtype with Pythia (bf16 and fp16). Forward checks used the tight limit in bf16 and fp16. Calibration widened it on one layer, to 1.01 (`benchmarks/monitor_model.py`).
 
