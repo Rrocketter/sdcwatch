@@ -92,7 +92,17 @@ With `nvidia-ml-py` installed, each GPU's line is followed by its temperature, c
 
 The last line of the report names what was tested, for example `All 3 GPUs passed.`
 
-The command exits with `0` if every GPU passes, `1` if any fails, and `2` if it could not run. If PyTorch sees no GPU, it tests nothing, exits with `2`, and says why, for example a CUDA build of PyTorch on a machine with AMD GPUs. It never falls back to the CPU on its own. That makes it easy to plug into a scheduler or a node health script.
+The exit code says what happened:
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every GPU passed |
+| `1` | At least one GPU failed: a wrong result, a CUDA error while it ran (such as an illegal memory access or an uncorrectable ECC error), no answer for 5 minutes, or an error that other GPUs of the same model do not give |
+| `2` | No GPU failed, but at least one could not be tested: out of memory (`COULD NOT RUN`), an error that does not show its cause (`COULD NOT FINISH`), or a software problem. This is not a pass |
+
+Before the check starts, every GPU runs the kernel once on a tiny input. If the Triton kernel does not compile with your PyTorch, that is a software problem and not a GPU fault: sdcwatch uses the plain PyTorch backend and says so at the top and in the report. With `--backend triton` it stops with `2` instead.
+
+If PyTorch sees no GPU, it tests nothing, exits with `2`, and says why, for example a CUDA build of PyTorch on a machine with AMD GPUs. It never falls back to the CPU on its own. That makes it easy to plug into a scheduler or a node health script.
 
 ## Results so far
 
@@ -156,11 +166,30 @@ PYTHONPATH=. python3 -m sdcwatch check
 What the GPU machine needs:
 
 - Python 3.10 or newer
-- PyTorch 2.1 or newer, built with CUDA for NVIDIA GPUs or with ROCm for AMD GPUs (it already brings NumPy with it in most setups)
+- PyTorch 2.1 or newer, built with CUDA for NVIDIA GPUs or with ROCm for AMD GPUs (it already brings NumPy with it in most setups). See [Tested PyTorch versions](#tested-pytorch-versions).
 - Triton for the fast kernel. CUDA builds of PyTorch on Linux include it. Without Triton, sdcwatch falls back to plain PyTorch on its own, or you can pick that with `--backend torch`.
 - Optional: `nvidia-ml-py` for temperature, clock and power readings. Without it the check still runs.
 
 Every flag in [Options](#options) works the same way here.
+
+### Tested PyTorch versions
+
+`sdcwatch check` on an RTX A4000 in a shared lab server, with the Triton that comes with each PyTorch:
+
+| PyTorch | Triton | Default check in 0.3.6 | Default check in 0.3.5 |
+|---|---|---|---|
+| 2.15.0 | 3.9.0 | works | works |
+| 2.14.1 | 3.8.0 | works | does not compile |
+| 2.13.0 | 3.7.1 | works | does not compile |
+| 2.12.1 | 3.7.1 | works | does not compile |
+| 2.11.0 | 3.6.0 | works | does not compile |
+| 2.10.0 | 3.6.0 | works | does not compile |
+| 2.9.1 | 3.5.1 | works | does not compile |
+| 2.8.0 | 3.4.0 | works | does not compile |
+| 2.2 to 2.7 | | not tested | not tested |
+| 2.1.0 | 2.1.0 | does not compile, uses the torch backend | does not compile |
+
+Where the kernel does not compile, 0.3.5 and older report a healthy GPU as `FAILED`. If you saw `PassManager::run failed` or `CompilationError` there, it was not your GPU. Update to 0.3.6.
 
 ### Option 2: a container
 

@@ -44,7 +44,7 @@ This is the complete list. The code that builds it is `build_payload()` in `sdcw
 | `patterns`, `limits` | `["random"]`, `{"bf16/random": 0.056}` | The input patterns, and the checksum limit of each dtype and pattern |
 | `self_test` | `false` | So deliberate bit flips are not counted as real faults |
 | `software` | python, torch, triton, and CUDA or ROCm versions (`cuda` on NVIDIA, `rocm` on AMD since 0.3.0), OS name, CPU architecture | Failures can depend on drivers and libraries |
-| `devices[]` | GPU model name, runs, TFLOP/s, worst ratio, checksum and repeat failure counts, whether the cross-GPU vote flagged it, pass or fail, whether it errored | The actual result |
+| `devices[]` | GPU model name, runs, TFLOP/s, worst ratio, checksum and repeat failure counts, whether the cross-GPU vote flagged it, the status (`pass`, `fail`, and since 0.3.6 `not_run` or `not_finished`), whether it errored | The actual result |
 
 ## What it never contains
 

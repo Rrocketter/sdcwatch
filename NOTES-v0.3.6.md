@@ -139,9 +139,44 @@ So the torch backend does about a third fewer bf16 multiplies in the same time a
 
 ROCm goes through the same code as older PyTorch. It was not tested on AMD hardware.
 
+## A software error is not a GPU fault
+
+**The kernel did not compile on most PyTorch versions.** 0.3.5 was run on an A4000 with PyTorch 2.1.0, 2.8.0, 2.9.1, 2.10.0, 2.11.0, 2.12.1, 2.13.0, 2.14.1 and 2.15.0, each with its own Triton. The Triton kernel compiled only with 2.15.0 (Triton 3.9.0). With the others the default check reported a healthy GPU as FAILED.
+
+- PyTorch 2.8.0 to 2.14.1 (Triton 3.4.0 to 3.8.0): the pass `TritonGPUOptimizeThreadLocality` moves a sum over a loop out of the loop. It stops on the assertion `loopResult.hasOneUse()`: the result of the loop may be used only once. The kernel used two of them in the ratio and again in the test that the sum is finite. That test was not needed. If a sum is not finite, the ratio is not finite either, and the ratio is tested too. Without it the kernel compiles on all of these versions. It is a change of three lines, two in the kernels of the check and one in the check of the stored output.
+- PyTorch 2.1.0 (Triton 2.1.0): `tl.dot` has no `input_precision` and takes no accumulator. That would need a second version of the multiply, so it was not done.
+
+The outputs and ratios with PyTorch 2.15.0 are bit-identical to 0.3.5 (sizes 1000, 1024, 1027 and 2048, every dtype and pattern). New tests check that sums and inputs that are not finite still give an infinite ratio.
+
+**Before the check, a tiny run.** Every GPU runs the checked multiply once at size 64 (65 if 16 does not divide the size, because Triton compiles another kernel then), in every dtype, in a process of its own. A crash of the compiler or a hang cannot take the check down. `sdcwatch/preflight.py` sorts the error:
+
+| What happens | Result | Exit code |
+|---|---|---|
+| The kernel does not compile, `--backend auto` | the torch backend is used, and a note says so at the start and in the report | that of the check |
+| The kernel does not compile, `--backend triton` | stops, names the PyTorch and Triton versions | 2 |
+| PyTorch cannot do the operation (fp16 on a CPU with 2.1.0) | that dtype is listed as not tested; if nothing is left, it stops | 0 or 2 |
+| A CUDA error while the GPU runs: illegal memory access, uncorrectable ECC error and others | FAILED | 1 |
+| The GPU gives no answer for 300 s (longer above size 4096) | FAILED | 1 |
+| Out of memory, or another program holds the GPU | COULD NOT RUN | 2 |
+| Any other error | COULD NOT FINISH, with the error | 2 |
+| A worker process is killed from outside | COULD NOT FINISH | 2 |
+| One GPU gives a compile error or an unknown error, others of the same model do not | FAILED for that GPU, no fallback | 1 |
+| The kernel compiles nowhere, and one GPU has a CUDA error | FAILED for that GPU, the others are tested with the torch backend | 1 |
+| A wrong result, and then any error | FAILED | 1 |
+| A bug in sdcwatch itself | stops with the error | 2 |
+
+A CUDA error before the kernel has ever run on a GPU counts as a fault only if a wrong setup cannot cause it. Otherwise it is unknown, for example "unknown error". Out of memory on one of several GPUs is not a fault of that GPU, although the others work.
+
+After the fallback the check uses fp32, the default of the torch backend, and the note says so. fp32 does not use the tensor cores. `--dtype bf16` does.
+
+Tested for real on A4000s: the compile error (2.1.0), the fp16 error on the CPU (2.1.0), out of memory (a memory cap for the test process) and a GPU that gives no answer (one worker process was frozen while the other GPU went on). ECC errors and illegal memory accesses were not caused on purpose. Their tests use the error texts of the CUDA driver.
+
 ## Known limits
 
 - The "small" pattern in fp16 is weak for faults that are there from the start (see above): 60% of the sign flips and none of the flips of the highest mantissa bit are found.
 - At size 4096 the warm-up checks 32 rows, not every output.
-- The Triton kernel does not compile with the Triton that comes with PyTorch 2.1.0 (Triton 2.1.0) and 2.8.0 (Triton 3.4.0) on an A4000. The default check then ends in an error and reports the GPU as FAILED, although only the software is at fault. 0.3.5 does the same. `--backend torch` works with both. Not fixed here. It works with PyTorch 2.15.0. Versions in between were not tested.
-- With PyTorch 2.1.0 a CPU cannot multiply in fp16, and `--device cpu --dtype fp16` reports that as a failure too. Also in 0.3.5.
+- With PyTorch 2.1.0 the Triton kernel does not compile, and the check uses the torch backend. PyTorch 2.2 to 2.7 were not tested.
+- A GPU that hangs while the main process sets up CUDA, before the tiny test run, still makes the command wait.
+- The compiler can only crash the whole command if it crashes on the large input and not on the tiny one. This was not seen.
+- An out-of-memory error during a burn-in ends it with exit code 2, unless `--keep-going` is set.
+- The tiny test run adds about 5 s to the first check of a command (22.2 s against 17.0 s for a 5 s check on two A4000s).
