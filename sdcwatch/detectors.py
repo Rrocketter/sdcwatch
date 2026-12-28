@@ -53,9 +53,6 @@ REFERENCE_ROWS = 32  # calibration: rows checked element by element on the CPU
 # correct output means that the checksum side is wrong. The largest clean ratios we could make on
 # purpose were 10.8 (standard, K = 4096) and 8.6 (tight). Standard ratios grow with sqrt(K).
 SAFE_RATIO = 16.0
-# Calibration checks a layer again only when its clean ratio is this much above the last checked one. So a
-# fault that starts during calibration can widen its limit by at most this factor without being seen.
-RECHECK = 1.25
 TIGHT_CALIBRATION_MARGIN = 1.5  # chosen on development seeds, see NOTES-better-limits.md
 
 
@@ -357,7 +354,7 @@ class ABFTMonitor:
             self.layer_tau = {}
             raise CalibrationError("no limits were set, because calibration found a problem in " + "; ".join(
                 f"{k}: {why}" for k, why in self._wrong.items()))
-        replayed = [k for k, v in self._max_ratio.items() if v > RECHECK * self._checked.get(k, -1.0)]
+        replayed = [k for k, v in self._max_ratio.items() if v > self._checked.get(k, -1.0)]
         if replayed:
             warnings.warn("sdcwatch: calibration did not verify " + ", ".join(replayed) + ". Their largest clean "
                           "error came from a CUDA graph replay, which cannot be compared with the CPU reference. If the "
@@ -387,7 +384,7 @@ class ABFTMonitor:
 
     def _check_calibration(self, key: str, ratio: Optional[float], x: torch.Tensor, w: torch.Tensor,
                            b: Optional[torch.Tensor], y: torch.Tensor, c: Optional[torch.Tensor] = None) -> None:
-        """Check one clean output on the CPU, the first time and when it raises the layer's ratio by RECHECK.
+        """Check one clean output on the CPU, the first time and whenever it raises the layer's ratio.
 
         ratio: the largest ratio so far, or None to read it from the results on the device.
         """
@@ -397,7 +394,7 @@ class ABFTMonitor:
             ratio = float(self._res[self._slots[key]])
         finite = math.isfinite(ratio)
         safe = SAFE_RATIO * (1.0 if key in self._tight else max(1.0, math.sqrt(x.shape[1] / 2048)))
-        if key in self._wrong or ratio <= min(safe, RECHECK * self._checked.get(key, -1.0)):
+        if key in self._wrong or ratio <= self._checked.get(key, -1.0):
             return
         why = _reference_error(x, w, b, y, c, self.tf32 and x.dtype == torch.float32)
         if why is None and finite and ratio > safe and y.dtype == w.dtype:
