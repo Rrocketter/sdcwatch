@@ -242,10 +242,11 @@ def _fault_site(case: Case, backend: str) -> InjectedFault:
     the output by 2^32 or more, so it nearly vanishes: the hard case that 0.1.1
     found on real GPUs, where a flip that makes an output huge would pass even a
     loose limit. That is bit 28 when it is set (the 0.1.x flip), else the highest
-    exponent bit that is set. The torch backend checks bf16 and fp16 outputs after
-    rounding, where a flip that shrinks the output stays under the limit at large
-    sizes (its known weakness, see the README), so there it flips the highest
-    exponent bit that is 0, which makes the output larger.
+    exponent bit that is set. The torch backend flips a bit of the rounded
+    bf16 or fp16 output. Where it also sums the rounded outputs (everything but CUDA
+    with PyTorch 2.8 or newer), a flip that shrinks the output stays under the limit at
+    large sizes. So in these dtypes it flips the highest exponent bit that is 0, which
+    makes the output larger.
     """
     row = case.x.shape[0] // 3
     y_row = case.x[row].double() @ case.w.double().t()

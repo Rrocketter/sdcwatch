@@ -2,7 +2,7 @@
 
 ## 0.3.6 (2026-12-27)
 
-The health check now finds more faults that are there from the start of a check, most of all in bf16.
+The health check now finds more faults that are there from the start of a check, most of all in bf16. And `--backend torch` no longer reports healthy GPUs as bad.
 
 - Fixed: a wrong output that was there from the start could still pass in bf16. Yiheng Gao found a case on an H100: a sign flip at output (1389, 2038) of random case #3, bf16, size 2048, which turned +0.992 into -0.992 on every run. The warm-up compared only the 32 rows with the largest row-sum error with the CPU reference, and this row ranked about 274th, because the rounding of 2048 bf16 outputs moves a row sum as much as the fault did. The warm-up now compares every output, up to size 2048. The new tests fail on 0.3.5 with this exact case.
 - On an RTX A4000 at size 2048, with random flips in the kernel that were present from the start, bf16 sign flips found went from 92.7% to 99.7%, and flips of the highest mantissa bit from 66.6% to 99.2%. fp16 gained 0.4 and 2.7 points, and fp32 did not change. With the default Triton backend, no clean input was reported wrong. `NOTES-v0.3.6.md` has the full table and what is still missed.
