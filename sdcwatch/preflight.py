@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -110,6 +111,12 @@ def threads_are_stuck() -> bool:
     return any(t.is_alive() for t in stuck)
 
 
+def time_step(start: float) -> float:
+    """Seconds since start for a loop that waits in short steps. A long step means that this
+    process was suspended, and then the GPU had no chance to answer either."""
+    return min(time.monotonic() - start, 10.0)
+
+
 def answer(fn: Callable[[], object], device: torch.device, seconds: float) -> object:
     """fn(), or NoAnswer if the GPU does not finish it in time. On the CPU there is no limit."""
     if device.type == "cpu":
@@ -124,7 +131,11 @@ def answer(fn: Callable[[], object], device: torch.device, seconds: float) -> ob
 
     t = threading.Thread(target=run, daemon=True)
     t.start()
-    t.join(seconds)
+    waited = 0.0
+    while t.is_alive() and waited < seconds:
+        start = time.monotonic()
+        t.join(min(1.0, seconds - waited))
+        waited += time_step(start)
     if not out:
         stuck.append(t)
         raise NoAnswer(f"the GPU stopped responding: no answer for {seconds:g} s")
@@ -326,4 +337,5 @@ def make_plan(backend: str = "auto", device_type: Optional[str] = None, devices:
               f"Error: {_last_line(why)}")
     if dtype is None and devs[0].torch_device.type == "cuda":
         notice += "\nIts default is fp32, which does not use the tensor cores. Add --dtype bf16 to test those."
-    return Plan(be, devs, dtypes, notice, {**more, **problems}, unsupported)
+    faults = {i: p for i, p in more.items() if p.kind == GPU}  # a fault in either run counts
+    return Plan(be, devs, dtypes, notice, {**more, **problems, **faults}, unsupported)

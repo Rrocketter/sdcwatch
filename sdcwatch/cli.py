@@ -129,7 +129,7 @@ def _main(argv=None) -> int:
             if args.json:
                 with open(args.json, "w") as fh:
                     json.dump(summary.to_dict(), fh, indent=2)
-            return 1 if summary.failed_cycles else 2 if summary.untested_cycles else (130 if summary.interrupted else 0)
+            return 1 if summary.failed_cycles else 2 if not summary.ok else (130 if summary.interrupted else 0)
 
         if args.cmd == "selftest":
             from .backends import get_backend
@@ -149,7 +149,9 @@ def _main(argv=None) -> int:
             missed = [g for g in groups if hit is None or not hit.by_pattern.get(g, {}).get("checksum_failures")]
             if hit is not None and hit.error or any(d.status in STATUS_TEXT for d in rep.devices):
                 print("\nSelf-test not finished: a device stopped with an error. See the reasons above.")
-                return 1 if any(d.error_kind == GPU for d in rep.devices) else 2  # the flipped bit is no fault
+                # the target fails because of the flipped bit, which is no fault
+                return 1 if any(d.error_kind == GPU or d.status == "fail" and d.index != target
+                                for d in rep.devices) else 2
             where_run = device_label(rep.device_type, target)
             cpu_note = " No GPU was tested." if rep.device_type == "cpu" else ""
             by_repeat = hit is not None and hit.repeat_mismatches > 0

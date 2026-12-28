@@ -403,6 +403,88 @@ def test_selftest_works_after_the_fallback(machine, capsys):
     assert "Self-test PASSED" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("extra", [[], ["--keep-going"]])
+def test_burnin_does_not_forget_a_fault_from_the_tiny_run(machine, capsys, extra):
+    machine(3, probe={0: COMPILE, 1: ILLEGAL, 2: COMPILE})
+    assert main(BURNIN + extra) == 1
+    assert capsys.readouterr().out.strip().splitlines()[-1].startswith("FAILED: 1 of 3 GPUs FAILED.")
+
+
+@pytest.mark.parametrize("run, code", [({1: ILLEGAL}, 1), ({}, 2)])
+def test_an_error_in_a_later_cycle_keeps_what_was_found(machine, monkeypatch, capsys, run, code):
+    machine(2, run=run)
+    real, calls = burnin.run_check, []
+
+    def later(**kw):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("no devices found")
+        return real(**kw)
+    monkeypatch.setattr(burnin, "run_check", later)
+    assert main(BURNIN[:2] + ["0.01"] + BURNIN[3:] + ["--keep-going"]) == code
+    out = capsys.readouterr().out
+    assert "Stopped by an error: cycle 1" in out and "PASSED" not in out
+
+
+def test_burnin_tries_a_gpu_without_memory_again_and_reports_a_late_fallback(machine, monkeypatch):
+    machine(1, probe={0: OOM})
+    s = burnin.run_burnin(0.0001, 0.05, [32], "fp32", ["random"], device_type="cpu")
+    assert s.untested_cycles == [0] and s.notice is None
+    machine(1)
+    plans = [{0: OOM}, {0: OOM}] + [{0: COMPILE}] * 1000  # the start, cycle 0, and later cycles
+    inner = preflight.probe
+
+    def probe(be, dev, dtypes, n):
+        if be.name != "triton":
+            return inner(be, dev, dtypes, n)
+        e = plans.pop(0)[0]
+        return {dt: Problem(classify(e, ran=False), str(e)) for dt in dtypes}
+    monkeypatch.setattr(preflight, "probe", probe)
+    reps = []
+    s = burnin.run_burnin(0.0002, 0.05, [32], "fp32", ["random"], device_type="cpu", keep_going=True,
+                          on_cycle=lambda rec, rep: reps.append(rep))
+    assert [r.devices[0].status for r in reps[:2]] == ["not_run", "pass"]
+    assert reps[1].backend == "torch" and reps[1].notice and s.notice
+
+
+def test_selftest_reports_another_gpu_with_wrong_results(machine, monkeypatch, capsys):
+    machine(3, run={2: OOM})
+    real = hc._cross_device_vote
+
+    def vote(results, labels=None):
+        results[1].reasons.append("same inputs gave different outputs on 1 runs")
+    monkeypatch.setattr(hc, "_cross_device_vote", vote)
+    assert real is not vote and main(["selftest", *SIZE]) == 1
+
+
+@pytest.mark.parametrize("first", [OOM, STRANGE])
+def test_a_fault_in_the_torch_run_is_not_replaced_by_the_first_error(machine, monkeypatch, capsys, tmp_path, first):
+    machine(models=["K80", "A4000"], probe={0: COMPILE, 1: first})
+    inner = preflight.probe
+
+    def probe(be, dev, dtypes, n):
+        if be.name == "torch" and dev.index == 1:
+            return {dt: Problem(GPU, str(ILLEGAL)) for dt in dtypes}
+        return inner(be, dev, dtypes, n)
+    monkeypatch.setattr(preflight, "probe", probe)
+    code, out, _, status, _ = check(capsys, tmp_path)
+    assert code == 1 and status == ["pass", "fail"] and "illegal memory access" in out
+
+
+def test_a_worker_that_dies_while_another_one_starts_is_not_a_stopped_gpu(monkeypatch):
+    monkeypatch.setattr(hc, "STALL_SECONDS", 20.0)
+    results = run_workers(monkeypatch, "send('ready'), os.kill(os.getpid(), 9)", "time.sleep(8), good()")
+    assert results[0].error_kind == KILLED and settle(results) == ["not_finished", "pass"]
+
+
+def test_time_while_the_process_is_suspended_does_not_count(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(preflight.time, "monotonic", lambda: now[0])
+    start = now[0]
+    now[0] += 3600
+    assert preflight.time_step(start) == 10
+
+
 def test_a_bug_in_the_check_does_not_exit_with_1(monkeypatch, capsys):
     def broken(*a, **k):
         raise KeyError("a bug")

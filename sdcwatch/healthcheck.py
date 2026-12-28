@@ -29,15 +29,15 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Collection, Dict, List, Optional
 
 import torch
 
 from . import __version__
 from .backends import DTYPES, Backend, DeviceInfo, InjectedFault, get_backend
-from .preflight import (GPU, KILLED, MEMORY, SOFTWARE, STALL_SECONDS, UNKNOWN, Problem, answer, child_command,
-                        classify, describe, make_plan, parse_dtypes, stuck)
+from .preflight import (GPU, KILLED, MEMORY, SOFTWARE, STALL_SECONDS, UNKNOWN, Plan, Problem, answer, child_command,
+                        classify, describe, make_plan, parse_dtypes, stuck, time_step)
 from .sensors import INTERVAL as SENSOR_INTERVAL
 from .sensors import SensorLog, format_sensors
 
@@ -474,11 +474,11 @@ def _run_in_threads(be: Backend, work: List[tuple], cases: List[Case], deadline:
                     sensors: SensorLog) -> None:
     """Run each (device, result) in a thread and fill in the results."""
     limit = _stall_limit(size)
-    seen = {d.index: time.monotonic() for d, _ in work}
+    waited = {d.index: 0.0 for d, _ in work}  # seconds since the last sign of life
 
     def run(d: DeviceInfo, r: DeviceResult) -> None:
         _run_device(be, d, cases, deadline, limits, plan if inject_on == d.index else {}, size, r, sync_every,
-                    lambda: seen.__setitem__(d.index, time.monotonic()))
+                    lambda: waited.__setitem__(d.index, 0.0))
 
     def one(d: DeviceInfo, r: DeviceResult) -> None:
         # a thread cannot be killed, so it fills in its own result, which is copied when it is done
@@ -486,8 +486,10 @@ def _run_in_threads(be: Backend, work: List[tuple], cases: List[Case], deadline:
         t = threading.Thread(target=run, args=(d, mine), daemon=True)
         t.start()
         while t.is_alive():
-            t.join(min(SENSOR_INTERVAL, limit))
-            if d.torch_device.type != "cpu" and t.is_alive() and time.monotonic() - seen[d.index] > limit:
+            start = time.monotonic()
+            t.join(min(SENSOR_INTERVAL, limit / 10))
+            waited[d.index] += time_step(start)
+            if d.torch_device.type != "cpu" and t.is_alive() and waited[d.index] > limit:
                 r.checksum_failures, r.repeat_mismatches = mine.checksum_failures, mine.repeat_mismatches
                 _set_error(r, Problem(GPU, f"the GPU stopped responding: no answer for {limit:g} s"))
                 stuck.append(t)
@@ -549,11 +551,12 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
 
         watched = {d.index for d in devs if d.torch_device.type != "cpu"}
         limit = _stall_limit(size)
-        seen = {i: time.monotonic() for i in procs}
+        waited = {i: 0.0 for i in procs}  # seconds since the last sign of life
+        starting, running, died = set(procs), set(), set()  # died: after "ready", while others were starting
 
         def drop_stalled(waiting: set) -> None:
             for i in sorted(waiting & watched):
-                if time.monotonic() - seen[i] > limit:
+                if waited[i] > limit:
                     waiting.discard(i)
                     procs[i].kill()
                     _set_error(by_index[i], Problem(GPU, f"the GPU stopped responding: no answer for {limit:g} s"))
@@ -561,12 +564,19 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
         def receive(waiting: set):
             """The next message (device, message) of a device in waiting, or None after a while without one."""
             drop_stalled(waiting)
+            start = time.monotonic()
             try:
                 i, msg = inbox.get(timeout=min(SENSOR_INTERVAL, limit))
             except queue.Empty:
                 return None
-            seen[i] = time.monotonic()
+            finally:
+                step = time_step(start)
+                for j in waiting:
+                    waited[j] += step
+            waited[i] = 0.0
             if i not in waiting:
+                if msg is EOF and i in running:
+                    died.add(i)
                 return None
             if isinstance(msg, tuple):  # alive, and what it found so far
                 by_index[i].checksum_failures, by_index[i].repeat_mismatches = msg[1:]
@@ -576,7 +586,6 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
                 _set_error(by_index[i], exited(i))
             return i, msg
 
-        starting, running = set(procs), set()
         while starting:  # each worker first sends "ready", or its result if the setup failed
             got = receive(starting)
             if got is None or got[1] is EOF:
@@ -586,9 +595,12 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
                 running.add(i)
             else:
                 _set_error(by_index[i], Problem(msg.error_kind, msg.error))
+        for i in died:
+            running.discard(i)
+            _set_error(by_index[i], exited(i))
         started = time.time()
         for i in running:
-            seen[i] = time.monotonic()
+            waited[i] = 0.0
             with contextlib.suppress(OSError):  # it died after "ready": its EOF comes next
                 pickle.dump(started + seconds, procs[i].stdin)
                 procs[i].stdin.flush()
@@ -831,7 +843,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: Optiona
               inject_on: Optional[int] = None, patterns: Optional[List[str]] = None,
               sync_every: int = SYNC_EVERY, workers: str = "auto",
               limits: Optional[Dict[str, float]] = None,
-              on_notice: Optional[Callable[[str], None]] = None) -> Report:
+              on_notice: Optional[Callable[[str], None]] = None, plan: Optional[Plan] = None) -> Report:
     """Run the health check on every visible device (or the listed ones).
 
     threshold: checksum limit in fp32 noise units, for every pattern. None
@@ -856,7 +868,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: Optiona
     First the kernel runs once on a tiny input on every device (see preflight.py). If the
     Triton kernel does not compile, backend "auto" uses the torch backend and says so in
     Report.notice (on_notice(text) is called before the check starts), and backend
-    "triton" raises RuntimeError. A device that stops with an error is only "fail" if the
+    "triton" raises RuntimeError. plan: the result of make_plan() for this size, if the
+    caller already has it; then backend, device_type, devices and dtype are not used. A device that stops with an error is only "fail" if the
     GPU is the reason. Otherwise its status is "not_run" or "not_finished".
     """
     parse_dtypes(dtype, backend)  # a wrong name is an error before anything runs
@@ -866,7 +879,9 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: Optiona
         raise ValueError("give threshold or limits, not both")
     if workers not in ("auto", "process", "thread"):
         raise ValueError(f"unknown workers {workers!r} (use auto, process or thread)")
-    plan = make_plan(backend, device_type, devices, dtype, size)
+    if plan is None:
+        plan = make_plan(backend, device_type, devices, dtype, size)
+    plan = replace(plan, problems=dict(plan.problems))  # it is changed below
     be, devs, dtypes = plan.backend, plan.devices, plan.dtypes
     dtype = ",".join(dtypes)
     if plan.notice and on_notice is not None:

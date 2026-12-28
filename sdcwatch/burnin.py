@@ -22,7 +22,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 from .healthcheck import (PATTERNS, STATUS_TEXT, Report, device_label, format_report, run_check, skipped_groups,
                           status_text, verdict)
-from .preflight import make_plan
+from .preflight import GPU, Plan, Problem, describe, make_plan
 
 SIZES = (1024, 2048, 4096)
 
@@ -36,13 +36,14 @@ class BurninSummary:
     first_failure: Optional[dict] = None  # cycle, seconds since start, failing devices and reasons
     untested_cycles: List[int] = field(default_factory=list)  # no GPU failed, but one could not be tested
     first_untested: Optional[dict] = None  # the same for the first of these
+    error: Optional[str] = None  # an error that ended the burn-in, not tied to one device
     notice: Optional[str] = None  # why the torch backend was used instead of the Triton kernel
     device_type: str = "cuda"  # what was tested: cuda (also ROCm), mps or cpu
     devices: Dict[int, dict] = field(default_factory=dict)  # per device: runs, failed cycles, sensor maxima
 
     @property
     def ok(self) -> bool:
-        return not self.failed_cycles and not self.untested_cycles
+        return not self.failed_cycles and not self.untested_cycles and self.error is None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -91,21 +92,35 @@ def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] 
     cycle, as `sdcwatch selftest` does.
     on_cycle(record, report) is called after each cycle.
     on_notice(text) is called once if the Triton kernel does not compile and the torch
-    backend takes over. The backend is picked at the start and stays the same.
+    backend takes over. The backend is picked at the start. A GPU that shows a fault in the
+    tiny run at the start fails every cycle.
     """
     if hours <= 0 or cycle_seconds <= 0 or not sizes:
         raise ValueError("hours and cycle_seconds must be positive, and sizes not empty")
     patterns = list(patterns or PATTERNS)
-    plan = make_plan(backend, device_type, devices, dtype)
-    if plan.notice:
-        backend, device_type = plan.backend.name, plan.devices[0].torch_device.type
-        if on_notice is not None:
-            on_notice(plan.notice)
+    summary = BurninSummary()
+    limits: Dict[int, Dict[str, float]] = {}
+    plans: Dict[int, Plan] = {}
+    faults: Dict[int, Problem] = {}  # GPUs with a fault in a tiny run: no later cycle may forget them
+
+    def plan_for(size: int) -> Plan:
+        old = plans.get(size)
+        if old is None or any(p.kind != GPU for p in old.problems.values()):  # a GPU without memory gets another try
+            plans[size] = new = make_plan(backend, device_type, devices, dtype, size)
+            if old is not None and old.backend.name != new.backend.name:
+                limits.pop(size, None)  # they belong to the other backend
+            faults.update({i: p for i, p in new.problems.items() if p.kind == GPU})
+            if new.notice and summary.notice is None:
+                summary.notice = new.notice
+                if on_notice is not None:
+                    on_notice(new.notice)
+        plans[size].problems.update(faults)
+        return plans[size]
+
     for size in sizes:  # refuse a size with nothing to test now, not hours into the run
+        plan = plan_for(size)
         if plan.usable:
             skipped_groups(plan.backend, plan.usable, size, plan.dtypes, patterns, plan.unsupported)
-    summary = BurninSummary(notice=plan.notice)
-    limits: Dict[int, Dict[str, float]] = {}
     start = time.time()
     out = open(jsonl, "a") if jsonl else None
     # SIGTERM (what systemd, Kubernetes and Slurm send to stop a job) ends the
@@ -117,10 +132,15 @@ def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] 
         while time.time() - start < hours * 3600:
             cycle = summary.cycles
             size = sizes[cycle % len(sizes)]
-            rep = run_check(seconds=cycle_seconds, size=size, dtype=dtype, backend=backend, device_type=device_type,
-                            devices=devices, patterns=patterns, limits=limits.get(size),
-                            inject_on=inject_on if cycle == inject_cycle else None)
-            rep.notice = plan.notice
+            try:
+                plan = plan_for(size)
+                rep = run_check(seconds=cycle_seconds, size=size, patterns=patterns, limits=limits.get(size),
+                                inject_on=inject_on if cycle == inject_cycle else None, plan=plan)
+            except Exception as e:
+                if cycle == 0:
+                    raise
+                summary.error = f"cycle {cycle} (size {size}) could not run: {describe(e)}"  # keep what was found
+                break
             if size not in limits and rep.ok:
                 limits[size] = dict(rep.limits)  # calibrated on a clean cycle: keep for this size
             elapsed = time.time() - start
@@ -189,11 +209,15 @@ def format_summary(s: BurninSummary) -> str:
     result = verdict(s.device_type, len(s.devices), failed, untested)
     if s.notice:
         lines.append(f"NOTE: {s.notice}")
+    if s.error:
+        lines.append(f"Stopped by an error: {s.error}")
     if s.first_failure or s.first_untested:
         f = s.first_failure or s.first_untested
         lines.append(f"First {'failure' if s.first_failure else 'cycle that could not finish'}: cycle {f['cycle']} (size {f['size']}), {f['seconds_since_start'] / 60:.1f} min "
                      f"after the start, on {', '.join(device_label(s.device_type, i) for i in f['devices'])}.")
         lines.append(f"{'FAILED' if s.first_failure else 'NOT FINISHED'}: {result} See the cycle report above.")
+    elif s.error:
+        lines.append("NOT FINISHED: the burn-in stopped early. This is not a pass.")
     elif s.cycles:
         lines.append(f"PASSED: every cycle passed. {result}")
     return "\n".join(lines)
