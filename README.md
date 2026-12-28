@@ -255,7 +255,7 @@ It runs back-to-back check cycles of every number format and input pattern, with
 | `--gpus 0,1,2` | Check only these GPUs |
 | `--dtype fp32` | Number format: `bf16` (default on GPU), `fp16`, `fp32`, or `all` for every one in the same run |
 | `--patterns all` | Input patterns: `random` (default), `ones`, `alternating`, `large`, `small`, `denormal`, a comma-separated list, or `all` |
-| `--backend torch` | Plain PyTorch, works on any device but is less sensitive |
+| `--backend torch` | Plain PyTorch, works on any device but is less sensitive. For bf16, use PyTorch 2.8 or newer: older versions skip some sizes, such as 1024 |
 | `--device cpu` | Test the CPU, for example to try it on a laptop. Without this flag, a machine with no visible GPU exits with `2` |
 | `--json report.json` | Save the full report |
 | `--share` | Send an anonymous summary of this run to the project, even in CI or after `sdcwatch telemetry off` |

@@ -136,8 +136,8 @@ class TorchBackend(Backend):
                 self._rounds_twice[key] = _rounds_more_than_once(self._product, *key)
             if self._rounds_twice[key]:
                 return (f"with PyTorch {torch.__version__} the GPU library rounds {name} products of size {size} more "
-                        "than once, so a healthy GPU would look wrong. Use PyTorch 2.8 or newer, the Triton backend, "
-                        "fp32, or another size such as 2048")
+                        "than once, so a healthy GPU would look wrong. Use PyTorch 2.8 or newer, fp32, or another "
+                        "size such as 2048")
         if pattern == "ones" and torch.tensor(float(size)).to(dtype).item() != size:
             return (f"every output is {size}, which {name} cannot hold, and the same rounding in every output adds up "
                     "in the row sums, so a healthy device would look wrong")

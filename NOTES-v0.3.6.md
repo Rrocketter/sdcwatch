@@ -59,8 +59,88 @@ What is still missed:
 - The "small" pattern in fp16. Its outputs are about as large as the tolerance floor of 4 x the smallest normal fp16 number (0.00024), so 60% of the sign flips and none of the mantissa flips are found, before and after. The floor is the same as in 0.3.5.
 - At size 4096, outputs that are small next to the others in their 64-column block.
 
-## Healthy GPUs
+## Healthy GPUs with the Triton backend
 
-Every dtype and pattern at sizes 1024, 2048 and 4096, with no fault: nothing was reported wrong with the Triton backend on an A4000 or with the torch backend on an Apple GPU.
+Every dtype and pattern at sizes 1024, 2048 and 4096, with no fault: nothing was reported wrong on an A4000. At sizes 1000, 1024, 1027 and 2048 the outputs and ratios are bit-identical to 0.3.5.
 
-The torch backend on an A4000 passed at 2048 and 4096, but fails at some sizes in bf16. This is not new: 0.3.5 fails at the same sizes. With `--backend torch`, bf16 at sizes 1000, 1024, 1032 and 1280 is reported wrong on all three healthy GPUs we tried (every pattern except `ones`, the same cases in both versions), because cuBLAS has a larger error there than fp32 accumulation with one rounding (rms 0.0020 to 0.0024 against 0.0017). Sizes 256, 512, 768, 1536 and 2048 pass. The default Triton backend is not affected. Not fixed here.
+## The torch backend failed healthy GPUs
+
+`--backend torch` reported healthy A4000s as wrong at many sizes. 0.3.5 does the same. It matters because this backend is picked on its own when Triton is missing, and `sdcwatch burnin` tests size 1024 by default. There were two causes.
+
+**1. cuBLAS can round more than once inside one product.** At some shapes it adds up the K terms in two to four parts, and rounds to bf16 or fp16 after each part. At size 1024 the first part ends at k = 384, at size 1280 at k = 640, at size 511 there are four parts. We found the parts with inputs whose small terms only survive if they are added before a rounding. At size 1024 only 63% of the bf16 outputs then equal the exact value rounded once, against 99.9% at size 2048. This is normal behavior, not a fault, but we cannot see why cuBLAS picks these shapes. Every size with parts failed in bf16, and no size without parts failed for this reason. The check that failed is the CPU reference in the warm-up, which allows one rounding. The checksum, the repeat test and the GPU vote all passed. fp16 has parts as well. Its rounding is 8 times finer, so it only failed at a few sizes below 1024 (481, 511 and 777 of those we tried).
+
+**2. In the `ones` pattern all outputs can round the same way.** Every output is the size of the matrix. bf16 cannot hold 1027 and stores 1024, in every output, so the error adds up over the row instead of averaging out. Here the checksum limit failed: the ratio was 11.8 and the largest limit is 8.
+
+**The fix.** From PyTorch 2.8 on, `torch.mm(..., out_dtype=torch.float32)` multiplies bf16 or fp16 inputs and returns fp32. The backend uses that, rounds once, and takes the row sums before the rounding. A change in the stored, rounded output still counts. No tolerance or limit was made wider.
+
+**It is still the bf16 multiply.** The inputs stay bf16. TFLOP/s of the bare multiply on an A4000, size 2048:
+
+| PyTorch | bf16 | bf16 with fp32 output | the same inputs as TF32 | as fp32 |
+|---|---|---|---|---|
+| 2.15.0 | 73 | 67 | 31 | 10 |
+| 2.8.0 | 71 | 64 | 34 | 10 |
+| 2.1.0 | 71 | not available | 33 | 11 |
+
+A product that ran as TF32 or fp32 could not reach 64. At size 2048, where cuBLAS rounds once, the rounded result is also bit-identical to the plain bf16 product.
+
+**PyTorch 2.1 to 2.7** cannot do this. The backend does not convert the inputs there, because that would test another mode of the GPU. It keeps the plain bf16 multiply and first probes whether the GPU library rounds more than once at this size. If it does, bf16 is not tested at that size, and neither is fp16 below size 1024. The report lists what was not tested and why. If nothing is left, the command stops with exit code 2. Size 1024 in bf16 is one of these sizes, size 2048 and 4096 are not.
+
+**CPU, Apple GPUs and older PyTorch** sum the rounded outputs, so `ones` is not tested at sizes that the dtype cannot hold exactly. It is listed as not tested. On an Apple GPU and a CPU, 56 sizes from 64 to 2047 gave no other false failure in bf16 or fp16.
+
+**Clean sweep.** 223 sizes from 255 to 4096: every 16th up to 2048, every 64th above, and 65 odd or uneven sizes. Every pattern in bf16, fp16 and fp32, on healthy A4000s, two runs each.
+
+| | bf16 | fp16 | fp32 |
+|---|---|---|---|
+| Before: sizes with a false failure | 77 of 223 | 5 of 223 | 0 |
+| After, PyTorch 2.15.0 | 0 | 0 | 0 |
+| After, PyTorch 2.1.0 (what is tested) | 0 | 0 | 0 |
+| Not tested, PyTorch 2.1.0 | 80 sizes | 24 sizes | 0 |
+
+With PyTorch 2.15.0 the largest error in bf16 is now 0.50 of the tolerance. It was 29 times the tolerance. Above size 2048 the check compares 32 rows. In the sweep every row was compared as well, with the same result. `sdcwatch burnin --backend torch` with every dtype and pattern ran 7 cycles at sizes 1000, 1024, 1027, 1280, 2048 and 4096 on three A4000s (4.9 minutes, 550,000 runs) with no failure.
+
+**Injected faults that the torch backend finds.** One flipped bit in one stored output, the same faults before and after, one A4000, all patterns. "Mantissa" is the highest mantissa bit. "Start" means the fault is there from the first run and is found by the CPU reference or by the limit. "Checksum" means the fault comes later and only the checksum counts. In a real check the repeat test also finds every later flip that changes an output.
+
+| Size | dtype | Flip | Faults | Start, before | Start, after | Checksum, before | Checksum, after |
+|---|---|---|---|---|---|---|---|
+| 1024 | bf16 | sign | 1400 | (false failure) | 99.7% | 35.6% | 100.0% |
+| 1024 | bf16 | mantissa | 1400 | (false failure) | 99.5% | 14.3% | 100.0% |
+| 1024 | bf16 | any bit | 1400 | (false failure) | 88.9% | 27.1% | 99.6% |
+| 1024 | fp16 | sign | 1400 | 93.8% | 93.8% | 90.3% | 99.9% |
+| 1024 | fp16 | mantissa | 1400 | 85.4% | 85.4% | 47.1% | 99.9% |
+| 1024 | fp16 | any bit | 1400 | 71.3% | 71.3% | 44.0% | 93.3% |
+| 2048 | bf16 | sign | 700 | 100.0% | 100.0% | 35.9% | 100.0% |
+| 2048 | bf16 | mantissa | 700 | 99.4% | 99.4% | 14.3% | 99.9% |
+| 2048 | bf16 | any bit | 700 | 83.3% | 83.3% | 27.0% | 96.3% |
+| 2048 | fp16 | sign | 700 | 94.7% | 94.7% | 91.9% | 100.0% |
+| 2048 | fp16 | mantissa | 700 | 85.1% | 85.1% | 49.0% | 99.6% |
+| 2048 | fp16 | any bit | 700 | 63.4% | 63.4% | 43.6% | 74.7% |
+| 4096 | bf16 | sign | 140 | 97.9% | 97.9% | 20.0% | 100.0% |
+| 4096 | bf16 | mantissa | 140 | 92.9% | 92.9% | 14.3% | 100.0% |
+| 4096 | bf16 | any bit | 140 | 71.4% | 71.4% | 23.6% | 89.3% |
+| 4096 | fp16 | sign | 140 | 94.3% | 94.3% | 82.9% | 100.0% |
+| 4096 | fp16 | mantissa | 140 | 84.3% | 84.3% | 37.9% | 99.3% |
+| 4096 | fp16 | any bit | 140 | 56.4% | 56.4% | 39.3% | 75.0% |
+
+"Before" here is the CPU reference of 0.3.6 with the old multiply. At size 1024 in bf16 it reported 8 of the 9 clean inputs as wrong, so its rate says nothing about detection. fp32 did not change: 99.1%, 96.7% and 37.6% from the start and 99.9%, 100% and 58.7% with the checksum at size 1024. PyTorch before 2.8, CPUs and Apple GPUs keep the "before" checksum rates.
+
+**Cost.** One checked multiply on an A4000 with PyTorch 2.15.0, without the repeat test. Memory is what the call needs on top of its inputs.
+
+| dtype | Size | Time before | Time after | Memory before | Memory after |
+|---|---|---|---|---|---|
+| bf16 | 1024 | 0.52 ms | 0.66 ms (1.26x) | 22 MiB | 26 MiB |
+| bf16 | 2048 | 0.70 ms | 1.12 ms (1.61x) | 64 MiB | 88 MiB |
+| bf16 | 4096 | 3.59 ms | 5.21 ms (1.45x) | 232 MiB | 352 MiB |
+| fp16 | 1024 | 0.52 ms | 0.66 ms (1.27x) | 22 MiB | 26 MiB |
+| fp16 | 2048 | 0.72 ms | 1.13 ms (1.57x) | 64 MiB | 88 MiB |
+| fp16 | 4096 | 3.77 ms | 5.59 ms (1.48x) | 232 MiB | 352 MiB |
+
+So the torch backend does about a third fewer bf16 multiplies in the same time at size 2048. Most of the extra time is the second rounding and the sums, not the multiply. fp32 uses the same memory and took 1% to 3% longer, which is about the spread between runs.
+
+ROCm goes through the same code as older PyTorch. It was not tested on AMD hardware.
+
+## Known limits
+
+- The "small" pattern in fp16 is weak for faults that are there from the start (see above): 60% of the sign flips and none of the flips of the highest mantissa bit are found.
+- At size 4096 the warm-up checks 32 rows, not every output.
+- The Triton kernel does not compile with the Triton that comes with PyTorch 2.1.0 (Triton 2.1.0) and 2.8.0 (Triton 3.4.0) on an A4000. The default check then ends in an error and reports the GPU as FAILED, although only the software is at fault. 0.3.5 does the same. `--backend torch` works with both. Not fixed here. It works with PyTorch 2.15.0. Versions in between were not tested.
+- With PyTorch 2.1.0 a CPU cannot multiply in fp16, and `--device cpu --dtype fp16` reports that as a failure too. Also in 0.3.5.
