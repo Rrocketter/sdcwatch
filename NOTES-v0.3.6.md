@@ -87,14 +87,15 @@ A product that ran as TF32 or fp32 could not reach 64. At size 2048, where cuBLA
 
 **CPU, Apple GPUs and older PyTorch** sum the rounded outputs, so `ones` is not tested at sizes that the dtype cannot hold exactly. It is listed as not tested. On an Apple GPU and a CPU, 56 sizes from 64 to 2047 gave no other false failure in bf16 or fp16.
 
-**Clean sweep.** 223 sizes from 255 to 4096: every 16th up to 2048, every 64th above, and 65 odd or uneven sizes. Every pattern in bf16, fp16 and fp32, on healthy A4000s, two runs each.
+**Clean sweep.** 223 sizes from 255 to 4096: every 16th up to 2048, every 64th above, and 78 sizes in between, many of them odd. Every pattern in bf16, fp16 and fp32, on healthy A4000s, two runs each.
 
 | | bf16 | fp16 | fp32 |
 |---|---|---|---|
-| Before: sizes with a false failure | 77 of 223 | 5 of 223 | 0 |
+| 0.3.5, PyTorch 2.15.0: sizes with a false failure | 77 of 223 | 3 of 223 | not run |
+| The reference of 0.3.6 with the old multiply | 77 | 5 | 0 |
 | After, PyTorch 2.15.0 | 0 | 0 | 0 |
 | After, PyTorch 2.1.0 (what is tested) | 0 | 0 | 0 |
-| Not tested, PyTorch 2.1.0 | 80 sizes | 24 sizes | 0 |
+| Not tested, PyTorch 2.1.0 (`ones` alone not counted) | 81 sizes | 24 sizes | 0 |
 
 With PyTorch 2.15.0 the largest error in bf16 is now 0.50 of the tolerance. It was 29 times the tolerance. Above size 2048 the check compares 32 rows. In the sweep every row was compared as well, with the same result. `sdcwatch burnin --backend torch` with every dtype and pattern ran 7 cycles at sizes 1000, 1024, 1027, 1280, 2048 and 4096 on three A4000s (4.9 minutes, 550,000 runs) with no failure.
 
