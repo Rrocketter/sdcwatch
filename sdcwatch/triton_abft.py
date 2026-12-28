@@ -245,7 +245,9 @@ if HAVE_TRITON:
                 bsum = tl.load(bsum_ptr)
                 babs = tl.load(babs_ptr)
                 r = tl.abs(got - (e + bsum)) / (acc_c * (bd + babs) + 1e-30)
-                r = tl.where(_finite(got) & _finite(e) & _finite(r), r, float("inf"))
+                # A sum that is not finite makes r not finite too. Do not test got and e as well:
+                # Triton 3.4 (PyTorch 2.8) cannot compile a loop result that is used twice.
+                r = tl.where(_finite(r), r, float("inf"))
                 r = tl.where(m_ok, r, 0.0)
                 tl.atomic_max(res_ptr + slot, tl.max(r, axis=0))
                 tl.atomic_xchg(cnt_ptr + pid_m, 0)  # leave the counter ready for the next layer
@@ -279,7 +281,7 @@ if HAVE_TRITON:
         bsum = tl.load(bsum_ptr)
         babs = tl.load(babs_ptr)
         r = tl.abs(got - (e + bsum)) / (acc_c * (bd + babs) + 1e-30)
-        r = tl.where(_finite(got) & _finite(e) & _finite(r), r, float("inf"))
+        r = tl.where(_finite(r), r, float("inf"))  # also when got or e is not finite
         r = tl.where(r_ok, r, 0.0)
         tl.atomic_max(res_ptr + slot_acc, tl.max(r, axis=0))
         if STORE:
@@ -293,7 +295,7 @@ if HAVE_TRITON:
                 mem += tl.sum(yv, axis=1)
                 mab += tl.sum(tl.abs(yv), axis=1)
             r2 = tl.abs(mem - ref) / (store_c * mab + 1e-30)
-            r2 = tl.where(_finite(mem) & _finite(r2), r2, float("inf"))
+            r2 = tl.where(_finite(r2), r2, float("inf"))
             r2 = tl.where(r_ok, r2, 0.0)
             tl.atomic_max(res_ptr + slot_store, tl.max(r2, axis=0))
 
