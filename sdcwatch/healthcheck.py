@@ -30,16 +30,17 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
-from typing import Collection, Dict, List, Optional
+from typing import Callable, Collection, Dict, List, Optional
 
 import torch
 
 from . import __version__
-from .backends import Backend, DeviceInfo, InjectedFault, get_backend
+from .backends import DTYPES, Backend, DeviceInfo, InjectedFault, get_backend
+from .preflight import (GPU, KILLED, MEMORY, SOFTWARE, STALL_SECONDS, UNKNOWN, Problem, answer, child_command,
+                        classify, describe, make_plan, parse_dtypes, stuck)
 from .sensors import INTERVAL as SENSOR_INTERVAL
 from .sensors import SensorLog, format_sensors
 
-DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 N_PATTERNS = 4              # input pairs in the "random" pattern
 PATTERNS = ("random", "ones", "alternating", "large", "small", "denormal")
 DEFAULT_PATTERNS = ("random",)
@@ -70,9 +71,10 @@ class DeviceResult:
     checksum_failures: int = 0
     repeat_mismatches: int = 0
     digests: List[str] = field(default_factory=list)
-    status: str = "pass"
+    status: str = "pass"  # pass, fail, not_run (no memory, or the software cannot) or not_finished (unknown error)
     reasons: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    error_kind: Optional[str] = None  # what kind of error it was, see preflight.py
     # per pattern group ("bf16/random"): runs, max_ratio, checksum_failures
     by_pattern: Dict[str, Dict[str, float]] = field(default_factory=dict)
     vote_flagged: bool = False  # the cross-GPU vote flagged this device
@@ -102,10 +104,20 @@ class Report:
     sensors_note: Optional[str] = None  # why there are no GPU sensor readings, if there are none
     device_type: str = "cuda"  # what was tested: cuda (also ROCm), mps or cpu
     skipped: Dict[str, str] = field(default_factory=dict)  # pattern groups that were not tested, and why
+    notice: Optional[str] = None  # why the torch backend was used instead of the Triton kernel
 
     @property
     def ok(self) -> bool:
         return all(d.status == "pass" for d in self.devices)
+
+    @property
+    def failed(self) -> bool:
+        return any(d.status == "fail" for d in self.devices)
+
+    @property
+    def exit_code(self) -> int:
+        """0: every device passed. 1: a device failed. 2: none failed, but one could not be tested."""
+        return 0 if self.ok else 1 if self.failed else 2
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -193,12 +205,18 @@ def make_cases(size: int, dtypes: List[str], patterns: List[str], skip: Collecti
 
 
 def skipped_groups(be: Backend, devs: List[DeviceInfo], size: int, dtypes: List[str],
-                   patterns: List[str]) -> Dict[str, str]:
+                   patterns: List[str], unsupported: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """The pattern groups that the backend cannot check at this size, and why.
+
+    unsupported: dtypes that do not work here at all, with the error (Plan.unsupported).
 
     Raises RuntimeError if nothing would be left to test."""
     skipped: Dict[str, str] = {}
     for dt in dtypes:
+        if unsupported and dt in unsupported:
+            why = f"PyTorch {torch.__version__} cannot multiply {dt} matrices on this device: {unsupported[dt]}"
+            skipped.update({f"{dt}/{name}": why for name in patterns})
+            continue
         for name in patterns:
             for d in devs:
                 why = be.cannot_check(d.torch_device, DTYPES[dt], size, name)
@@ -272,16 +290,28 @@ def _inject_plan(cases: List[Case], backend: Backend) -> Dict[int, InjectedFault
     return plan
 
 
+def _stall_limit(size: int) -> float:
+    """Seconds without a sign of life after which a GPU counts as not responding.
+
+    A batch of 32 runs at size 4096 is 4.4e12 operations, which takes about a second."""
+    return STALL_SECONDS * max(1.0, (size / 4096) ** 3)
+
+
+def _set_error(result: DeviceResult, problem: Problem) -> None:
+    result.error, result.error_kind = problem.text, problem.kind
+
+
 def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: float,
                 limits: Dict[str, float], inject: Dict[int, InjectedFault], size: int,
-                result: DeviceResult, sync_every: int = SYNC_EVERY) -> None:
+                result: DeviceResult, sync_every: int = SYNC_EVERY,
+                beat: Callable[[], None] = lambda: None) -> None:
     """Run the cases in turn until the deadline, checking every run.
 
     Every run's checksum ratio and repeat-test result stay on the GPU, in slot k
     of two small buffers. The host reads both buffers once every sync_every runs
     and only then counts failures. Waiting for the GPU after every run used to
     leave it idle while Python launched the next one. Each run is still checked,
-    with the same limits.
+    with the same limits. beat() is called after every read, as a sign of life.
     """
     try:
         if dev.torch_device.type == "cuda":
@@ -292,6 +322,7 @@ def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: 
             data.append((xd, wd, backend.prepare(wd)))
         n = len(data)
         stats = {c.group: {"runs": 0, "max_ratio": 0.0, "checksum_failures": 0} for c in cases}
+        result.by_pattern = stats  # filled in as the runs are read, so an error later loses nothing
         golden: List[Optional[torch.Tensor]] = [None] * n
         f32 = dict(device=dev.torch_device, dtype=torch.float32)
         res = torch.zeros(sync_every, **f32)     # checksum ratio of each pending run
@@ -316,6 +347,7 @@ def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: 
             pending.clear()
             res.zero_()
             differs.zero_()
+            beat()
 
         start = time.perf_counter()
         it = 0
@@ -342,9 +374,8 @@ def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: 
         result.iterations = it
         result.tflops = 2.0 * size ** 3 * it / max(result.seconds, 1e-9) / 1e12
         result.digests = [_digest(g) for g in golden]
-        result.by_pattern = stats
     except Exception as e:  # report the error, keep checking the other devices
-        result.error = f"{type(e).__name__}: {e}"
+        _set_error(result, Problem(classify(e), describe(e)))
 
 
 def _device_worker(send, recv, backend: str, device_type: Optional[str], index: int, size: int,
@@ -361,9 +392,19 @@ def _device_worker(send, recv, backend: str, device_type: Optional[str], index: 
     the same bits without sending them through a pipe. It loads each case onto the
     GPU and launches it once (the kernels were compiled by the warm-up, so this
     only loads them), sends "ready", and starts when it receives the deadline. It
-    sends back its DeviceResult, at once if the setup failed.
+    sends back its DeviceResult, at once if the setup failed. In between it sends
+    ("alive", checksum failures, repeat mismatches), so the parent notices a GPU that
+    stops responding and still knows what was found if this process dies.
     """
     result = DeviceResult(index, "")
+    last = [0.0, (0, 0)]
+
+    def beat() -> None:
+        found = (result.checksum_failures, result.repeat_mismatches)
+        if found != last[1] or time.monotonic() - last[0] >= 1.0:
+            last[:] = [time.monotonic(), found]
+            send(("alive", *found))
+
     try:
         be = get_backend(backend, device_type)
         dev = next(d for d in be.devices() if d.index == index)
@@ -375,13 +416,14 @@ def _device_worker(send, recv, backend: str, device_type: Optional[str], index: 
         for case in cases:
             wd = case.w.to(dev.torch_device)
             be.checked_matmul_into(case.x.to(dev.torch_device), wd, be.prepare(wd), scratch, 0)
-        be.synchronize(dev.torch_device)
+            be.synchronize(dev.torch_device)
+            beat()
     except Exception as e:
-        result.error = f"{type(e).__name__}: {e}"
+        _set_error(result, Problem(classify(e), describe(e)))
         send(result)
         return
     send("ready")
-    _run_device(be, dev, cases, recv(), limits, inject, size, result, sync_every)
+    _run_device(be, dev, cases, recv(), limits, inject, size, result, sync_every, beat)
     send(result)
 
 
@@ -398,7 +440,7 @@ def _worker_main() -> None:
     finished = threading.Event()
 
     def send(msg) -> None:
-        if not isinstance(msg, str):  # the DeviceResult, the last message
+        if isinstance(msg, DeviceResult):  # the last message
             finished.set()
         pickle.dump(msg, out)
         out.flush()
@@ -427,6 +469,43 @@ def _exit_when_parent_is_gone(inp, finished: threading.Event) -> None:
     os._exit(0 if finished.is_set() else 3)
 
 
+def _run_in_threads(be: Backend, work: List[tuple], cases: List[Case], deadline: float, limits: Dict[str, float],
+                    inject_on: Optional[int], plan: Dict[int, InjectedFault], size: int, sync_every: int,
+                    sensors: SensorLog) -> None:
+    """Run each (device, result) in a thread and fill in the results."""
+    limit = _stall_limit(size)
+    seen = {d.index: time.monotonic() for d, _ in work}
+
+    def run(d: DeviceInfo, r: DeviceResult) -> None:
+        _run_device(be, d, cases, deadline, limits, plan if inject_on == d.index else {}, size, r, sync_every,
+                    lambda: seen.__setitem__(d.index, time.monotonic()))
+
+    def one(d: DeviceInfo, r: DeviceResult) -> None:
+        # a thread cannot be killed, so it fills in its own result, which is copied when it is done
+        mine = DeviceResult(r.index, r.name)
+        t = threading.Thread(target=run, args=(d, mine), daemon=True)
+        t.start()
+        while t.is_alive():
+            t.join(min(SENSOR_INTERVAL, limit))
+            if d.torch_device.type != "cpu" and t.is_alive() and time.monotonic() - seen[d.index] > limit:
+                r.checksum_failures, r.repeat_mismatches = mine.checksum_failures, mine.repeat_mismatches
+                _set_error(r, Problem(GPU, f"the GPU stopped responding: no answer for {limit:g} s"))
+                stuck.append(t)
+                return
+        r.__dict__.update(mine.__dict__)
+
+    threads = [threading.Thread(target=one, args=dr, daemon=True) for dr in work]
+    for t in threads:
+        t.start()
+    sensors.sample()
+    while True:  # sample the GPU sensors while the checks run; NVML stays out of the checked loop
+        alive = [t for t in threads if t.is_alive()]
+        if not alive:
+            break
+        alive[0].join(SENSOR_INTERVAL)
+        sensors.sample()
+
+
 def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceResult], seconds: float,
                       size: int, dtypes: List[str], patterns: List[str], limits: Dict[str, float],
                       inject_on: Optional[int], plan: Dict[int, InjectedFault], sync_every: int,
@@ -438,9 +517,7 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
     script again in each worker, which breaks scripts without a
     `if __name__ == "__main__"` guard and scripts read from stdin.
     """
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cmd = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
-           "from sdcwatch.healthcheck import _worker_main; _worker_main()", root]
+    cmd = child_command("healthcheck", "_worker_main")
     by_index = {r.index: r for r in results}
     inbox: "queue.Queue" = queue.Queue()
     EOF = object()
@@ -462,41 +539,68 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
             p.stdin.flush()
             threading.Thread(target=read, args=(d.index, p.stdout), daemon=True).start()
 
-        def exited(i: int) -> str:
+        def exited(i: int) -> Problem:
             try:
                 code = procs[i].wait(10)
             except subprocess.TimeoutExpired:
                 code = None
-            return f"worker process exited with code {code}"
+            # SIGKILL and SIGTERM come from outside, for example when the machine is out of memory
+            return Problem(KILLED if code in (-9, -15) else UNKNOWN, f"worker process exited with code {code}")
+
+        watched = {d.index for d in devs if d.torch_device.type != "cpu"}
+        limit = _stall_limit(size)
+        seen = {i: time.monotonic() for i in procs}
+
+        def drop_stalled(waiting: set) -> None:
+            for i in sorted(waiting & watched):
+                if time.monotonic() - seen[i] > limit:
+                    waiting.discard(i)
+                    procs[i].kill()
+                    _set_error(by_index[i], Problem(GPU, f"the GPU stopped responding: no answer for {limit:g} s"))
+
+        def receive(waiting: set):
+            """The next message (device, message) of a device in waiting, or None after a while without one."""
+            drop_stalled(waiting)
+            try:
+                i, msg = inbox.get(timeout=min(SENSOR_INTERVAL, limit))
+            except queue.Empty:
+                return None
+            seen[i] = time.monotonic()
+            if i not in waiting:
+                return None
+            if isinstance(msg, tuple):  # alive, and what it found so far
+                by_index[i].checksum_failures, by_index[i].repeat_mismatches = msg[1:]
+                return None
+            waiting.discard(i)
+            if msg is EOF:
+                _set_error(by_index[i], exited(i))
+            return i, msg
 
         starting, running = set(procs), set()
         while starting:  # each worker first sends "ready", or its result if the setup failed
-            i, msg = inbox.get()
-            starting.discard(i)
+            got = receive(starting)
+            if got is None or got[1] is EOF:
+                continue
+            i, msg = got
             if msg == "ready":
                 running.add(i)
-            elif msg is EOF:
-                by_index[i].error = exited(i)
             else:
-                by_index[i].error = msg.error
+                _set_error(by_index[i], Problem(msg.error_kind, msg.error))
         started = time.time()
         for i in running:
-            pickle.dump(started + seconds, procs[i].stdin)
-            procs[i].stdin.flush()
+            seen[i] = time.monotonic()
+            with contextlib.suppress(OSError):  # it died after "ready": its EOF comes next
+                pickle.dump(started + seconds, procs[i].stdin)
+                procs[i].stdin.flush()
         sensors.sample()
+        sampled = time.monotonic()
         while running:  # sample the GPU sensors while the workers run
-            try:
-                i, msg = inbox.get(timeout=SENSOR_INTERVAL)
-            except queue.Empty:
+            got = receive(running)
+            if got is not None and got[1] is not EOF:
+                by_index[got[0]].__dict__.update(got[1].__dict__)
+            if time.monotonic() - sampled >= SENSOR_INTERVAL or got is not None:
                 sensors.sample()
-                continue
-            if i in running:
-                running.discard(i)
-                if msg is EOF:
-                    by_index[i].error = exited(i)
-                else:
-                    by_index[i].__dict__.update(msg.__dict__)
-            sensors.sample()
+                sampled = time.monotonic()
     finally:
         for p in procs.values():
             try:
@@ -599,11 +703,11 @@ def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tupl
     Every device runs a case before the next case starts, so only one reference is
     in memory at a time.
 
-    Returns (errors, noise, wrong): devices that failed with an exception, for each
+    Returns (errors, noise, wrong): devices that stopped with an error, for each
     device the worst clean ratio of each pattern group, and devices whose warm-up
-    output was wrong, with the reason. A wrong device is left out of noise.
+    output was wrong, with the reason. Both are left out of noise.
     """
-    errors: Dict[int, str] = {}
+    errors: Dict[int, Problem] = {}
     noise: Dict[int, Dict[str, float]] = {d.index: {} for d in devs}
     wrong: Dict[int, List[str]] = {}
     for case in cases:
@@ -615,23 +719,25 @@ def _warmup(backend: Backend, devs: List[DeviceInfo], cases: List[Case]) -> tupl
             # launches on the current device, so leaving it on the last GPU broke later
             # kernel calls on cuda:0 from the same thread.
             on_device = torch.cuda.device(d.torch_device) if d.torch_device.type == "cuda" else contextlib.nullcontext()
-            try:
+
+            def run() -> tuple:
                 with on_device:
                     xd, wd = case.x.to(d.torch_device), case.w.to(d.torch_device)
                     y, ratio = backend.checked_matmul(xd, wd, backend.prepare(wd))
                     backend.synchronize(d.torch_device)
-                    worst = noise[d.index]
-                    prev = worst.get(case.group, 0.0)
-                    worst[case.group] = max(prev, ratio) if ratio == ratio else float("inf")
-                    if reference is None:
-                        reference = _Reference(case.x, case.w)
-                    why = reference.verify(y)
-                    if why is not None:
-                        wrong.setdefault(d.index, []).append(f"pattern {case.label}: {why}")
+                    return y.cpu(), ratio
+            try:
+                y, ratio = answer(run, d.torch_device, _stall_limit(case.x.shape[0]))
+                worst = noise[d.index]
+                prev = worst.get(case.group, 0.0)
+                worst[case.group] = max(prev, ratio) if ratio == ratio else float("inf")
+                if reference is None:
+                    reference = _Reference(case.x, case.w)
+                why = reference.verify(y)
+                if why is not None:
+                    wrong.setdefault(d.index, []).append(f"pattern {case.label}: {why}")
             except Exception as e:
-                errors[d.index] = f"{type(e).__name__}: {e}"
-    for i in errors:
-        wrong.pop(i, None)
+                errors[d.index] = Problem(classify(e), describe(e))
     noise = {i: n for i, n in noise.items() if i not in errors and i not in wrong}
     return errors, noise, wrong
 
@@ -691,12 +797,41 @@ def _cross_device_vote(results: List[DeviceResult], labels: Optional[List[str]] 
                     r.reasons.append(f"pattern {label}: GPUs {others} disagree and there is no majority")
 
 
-def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "bf16",
+_ERROR_NOTE = {
+    MEMORY: "could not run: there was no free memory, or another program holds the GPU. This is not a GPU fault",
+    SOFTWARE: "could not run: this is a software problem, not a GPU fault",
+    KILLED: "the test could not finish: something outside stopped it",
+    UNKNOWN: "the test could not finish, and the error does not show if the GPU or the software is the reason",
+}
+
+
+def _settle(results: List[DeviceResult]) -> None:
+    """Set each device's status from what was found on it. Call after all reasons are in."""
+    for r in results:
+        found = bool(r.reasons)  # wrong results count, whatever error came after them
+        if r.error is None:
+            r.status = "fail" if found else "pass"
+            continue
+        kind = r.error_kind or UNKNOWN
+        works = [p.index for p in results if p.name == r.name and p.error is None]
+        note = _ERROR_NOTE.get(kind)
+        if kind in (SOFTWARE, UNKNOWN) and works:
+            kind = r.error_kind = GPU
+            note = f"GPU {', '.join(map(str, works))} of the same model ran the same test without an error"
+        r.reasons.insert(0, f"error: {r.error}")
+        if note:
+            r.reasons.insert(1, note)
+        r.status = ("fail" if found or kind == GPU else
+                    "not_run" if kind in (MEMORY, SOFTWARE) else "not_finished")
+
+
+def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: Optional[str] = "bf16",
               backend: str = "auto", device_type: Optional[str] = None,
               devices: Optional[List[int]] = None, threshold: Optional[float] = None,
               inject_on: Optional[int] = None, patterns: Optional[List[str]] = None,
               sync_every: int = SYNC_EVERY, workers: str = "auto",
-              limits: Optional[Dict[str, float]] = None) -> Report:
+              limits: Optional[Dict[str, float]] = None,
+              on_notice: Optional[Callable[[str], None]] = None) -> Report:
     """Run the health check on every visible device (or the listed ones).
 
     threshold: checksum limit in fp32 noise units, for every pattern. None
@@ -707,7 +842,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     sync_every: runs between reads of the results from the GPU. 1 waits for the
     GPU after every run, as 0.1.x did (for speed comparisons).
     dtype: one of DTYPES, a comma-separated list of them, or "all". Every dtype
-    runs in the same timed loop, with its own limits.
+    runs in the same timed loop, with its own limits. None: bf16 with the Triton
+    backend, fp32 with the torch backend.
     limits: a checksum limit per group ("dtype/pattern"), for example the limits
     of an earlier Report, so several runs share the same limits. Not with threshold.
     workers: "process" runs each device in its own process, "thread" in a thread
@@ -716,34 +852,43 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
 
     Patterns that the backend cannot check at this size are left out and listed in
     Report.skipped. If none is left, this raises RuntimeError.
+
+    First the kernel runs once on a tiny input on every device (see preflight.py). If the
+    Triton kernel does not compile, backend "auto" uses the torch backend and says so in
+    Report.notice (on_notice(text) is called before the check starts), and backend
+    "triton" raises RuntimeError. A device that stops with an error is only "fail" if the
+    GPU is the reason. Otherwise its status is "not_run" or "not_finished".
     """
-    dtypes = list(DTYPES) if dtype == "all" else [t.strip() for t in dtype.split(",") if t.strip()]
-    bad = [t for t in dtypes if t not in DTYPES]
-    if bad or not dtypes:
-        raise ValueError(f"unknown dtype {dtype!r} (use all, or {', '.join(DTYPES)})")
-    dtype = ",".join(dict.fromkeys(dtypes))
+    parse_dtypes(dtype, backend)  # a wrong name is an error before anything runs
     if sync_every < 1:
         raise ValueError("sync_every must be 1 or more")
     if limits is not None and threshold is not None:
         raise ValueError("give threshold or limits, not both")
     if workers not in ("auto", "process", "thread"):
         raise ValueError(f"unknown workers {workers!r} (use auto, process or thread)")
-    be = get_backend(backend, device_type)
-    devs = be.devices()
-    if devices is not None:
-        devs = [d for d in devs if d.index in devices]
-    if not devs:
-        raise RuntimeError(f"no devices found for backend {be.name!r}")
+    plan = make_plan(backend, device_type, devices, dtype, size)
+    be, devs, dtypes = plan.backend, plan.devices, plan.dtypes
+    dtype = ",".join(dtypes)
+    if plan.notice and on_notice is not None:
+        on_notice(plan.notice)
     if size is None:
         size = 2048 if devs[0].torch_device.type == "cuda" else 256
     if be.name == "triton" and devs[0].torch_device.type == "cpu":
         size = min(size, 128)  # Triton interpreter: correctness only
     patterns = list(patterns or DEFAULT_PATTERNS)
-    skipped = skipped_groups(be, devs, size, dtype.split(","), patterns)
-    cases = make_cases(size, dtype.split(","), patterns, skipped)
+    try:
+        skipped = skipped_groups(be, plan.usable, size, dtypes, patterns, plan.unsupported)
+    except RuntimeError as e:
+        if not any(p.kind == GPU for p in plan.problems.values()):
+            raise
+        skipped = {}  # nothing to test on the others, but the GPU with a fault is still reported
+        for d in plan.usable:
+            plan.problems[d.index] = Problem(SOFTWARE, str(e))
+    cases = make_cases(size, dtypes, patterns, skipped)
     groups = list(dict.fromkeys(c.group for c in cases))
     results = [DeviceResult(d.index, d.name) for d in devs]
-    warm_errors, noise, warm_wrong = _warmup(be, devs, cases)
+    warm_errors, noise, warm_wrong = _warmup(be, plan.usable, cases)
+    warm_errors = {**plan.problems, **warm_errors}
     group_noise = {}
     for g in groups:
         vals = sorted(noise[i][g] for i in noise)
@@ -762,42 +907,31 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         source = "fixed"
     known = [v for v in group_noise.values() if v is not None]
     clean_noise = max(known) if known else None
-    plan = _inject_plan(cases, be)
+    faults = _inject_plan(cases, be)
     for r in results:
         if r.index in warm_errors:
-            r.error = warm_errors[r.index]
+            _set_error(r, warm_errors[r.index])
     ok_devs = [d for d in devs if d.index not in warm_errors]
     if workers == "auto":
         workers = "process" if len(ok_devs) > 1 and ok_devs[0].torch_device.type == "cuda" else "thread"
     sensors = SensorLog.open(ok_devs)
     try:
         if workers == "process":
-            started = _run_in_processes(be, ok_devs, results, seconds, size, dtype.split(","), patterns,
-                                        limits, inject_on, plan, sync_every, sensors, skipped)
+            started = _run_in_processes(be, ok_devs, results, seconds, size, dtypes, patterns,
+                                        limits, inject_on, faults, sync_every, sensors, skipped)
         else:
             started = time.time()
             deadline = started + seconds
-            threads = [threading.Thread(target=_run_device,
-                                        args=(be, d, cases, deadline, limits,
-                                              plan if inject_on == d.index else {}, size, r, sync_every))
-                       for d, r in zip(devs, results) if d.index not in warm_errors]
-            for t in threads:
-                t.start()
-            sensors.sample()
-            while True:  # sample the GPU sensors while the checks run; NVML stays out of the checked loop
-                alive = [t for t in threads if t.is_alive()]
-                if not alive:
-                    break
-                alive[0].join(SENSOR_INTERVAL)
-                sensors.sample()
+            _run_in_threads(be, [(d, r) for d, r in zip(devs, results) if d.index not in warm_errors], cases,
+                            deadline, limits, inject_on, faults, size, sync_every, sensors)
         for r in results:
             r.sensors = sensors.summary(r.index)
     finally:
         sensors.close()
 
     for r in results:
-        if r.error:
-            r.reasons.append(f"error: {r.error}")
+        if r.error and not r.by_pattern and r.checksum_failures:  # from the messages of a worker that died
+            r.reasons.append(f"checksum mismatch on {r.checksum_failures} runs before the error")
         for g, s in r.by_pattern.items():
             if s["checksum_failures"]:
                 r.reasons.append(f"checksum mismatch on {s['checksum_failures']} of {s['runs']} {g} runs "
@@ -806,8 +940,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
             r.reasons.append(f"same inputs gave different outputs on {r.repeat_mismatches} runs")
         r.reasons.extend(warm_wrong.get(r.index, []))  # wrong before the timed run started
     _cross_device_vote(results, [c.label for c in cases])
-    for r in results:
-        r.status = "fail" if r.reasons else "pass"
+    _settle(results)
 
     host = {"python": platform.python_version(), "torch": torch.__version__,
             "os": platform.system(), "machine": platform.machine()}
@@ -822,32 +955,49 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         host["cuda"] = str(torch.version.cuda)
     return Report(__version__, be.name, dtype, size, seconds, max(limits.values()), started, host, results,
                   inject_on, clean_noise, source, patterns, [c.label for c in cases], limits, group_noise,
-                  sensors.note, devs[0].torch_device.type, skipped)
+                  sensors.note, devs[0].torch_device.type, skipped, plan.notice)
 
 
 def device_label(device_type: str, index: int) -> str:
     return {"cpu": "CPU", "mps": "Apple GPU (MPS)"}.get(device_type, f"GPU {index}")
 
 
-def verdict(device_type: str, total: int, failed: int) -> str:
+def verdict(device_type: str, total: int, failed: int, untested: int = 0) -> str:
     """The last word on a check. It names what was tested, so a CPU run cannot read as a GPU pass."""
-    if device_type in ("cpu", "mps"):
-        what = device_label(device_type, 0)
-    elif failed and total > 1:
-        what = f"{failed} of {total} GPUs"
-    else:
-        what = "1 GPU" if total == 1 else f"All {total} GPUs"
-    return f"{what} {'FAILED' if failed else 'passed'}." + (" No GPU was tested." if device_type == "cpu" else "")
+    def what(n: int) -> str:
+        if device_type in ("cpu", "mps"):
+            return device_label(device_type, 0)
+        if total == 1:
+            return "1 GPU"
+        return f"All {total} GPUs" if n == total and not failed else f"{n} of {total} GPUs"
+
+    parts = []
+    if failed:
+        parts.append(f"{what(failed)} FAILED.")
+    if untested:
+        parts.append(f"{what(untested)} could not be tested." + ("" if failed else " This is not a pass."))
+    if not parts:
+        parts.append(f"{what(total)} passed.")
+    return " ".join(parts) + (" No GPU was tested." if device_type == "cpu" else "")
+
+
+STATUS_TEXT = {"not_run": "COULD NOT RUN", "not_finished": "COULD NOT FINISH"}
+
+
+def status_text(status: str) -> str:
+    return STATUS_TEXT.get(status, status.upper())
 
 
 def format_report(rep: Report) -> str:
     extra = "" if rep.patterns == list(DEFAULT_PATTERNS) else f", patterns {','.join(rep.patterns)}"
     lines = [f"sdcwatch {rep.sdcwatch_version} health check: backend {rep.backend}, {rep.dtype}, "
              f"{rep.size}x{rep.size} matmuls{extra}, {rep.seconds_budget:g} s budget", ""]
+    if rep.notice:
+        lines += [f"NOTE: {rep.notice}", ""]
     lines.append(f"{'Dev':<4} {'Model':<28} {'Runs':>7} {'TFLOP/s':>8} {'Worst ratio':>12}  Result")
     for d in rep.devices:
         lines.append(f"{d.index:<4} {d.name[:28]:<28} {d.iterations:>7} {d.tflops:>8.2f} "
-                     f"{d.max_ratio:>12.3g}  {d.status.upper()}")
+                     f"{d.max_ratio:>12.3g}  {status_text(d.status)}")
         sensor_line = format_sensors(d.sensors)
         if sensor_line:
             lines.append(f"     {sensor_line}")
@@ -856,7 +1006,8 @@ def format_report(rep: Report) -> str:
     calibrated = rep.threshold_source == "calibrated"
     if len(rep.limits) <= 1:
         how = (f"set to {CALIBRATION_MARGIN:g}x the clean noise measured at the start ({rep.clean_noise:.3g})"
-               if calibrated and rep.clean_noise is not None else "set by --threshold")
+               if calibrated and rep.clean_noise is not None else
+               "the loosest one, because no device finished the warm-up" if calibrated else "set by --threshold")
         lines += ["", "Worst ratio is the largest checksum error seen, in units of fp32 rounding noise. "
                   f"The limit is {rep.threshold:.3g}, {how}."]
     else:
@@ -879,6 +1030,8 @@ def format_report(rep: Report) -> str:
                      "once in each pattern." if len(rep.limits) > 1 else
                      f"Self-test: one bit was flipped on purpose on device {rep.injected_on}.")
     lines.append("")
-    failed = sum(d.status != "pass" for d in rep.devices)
-    lines.append(verdict(rep.device_type, len(rep.devices), failed) + (" See the reasons above." if failed else ""))
+    failed = sum(d.status == "fail" for d in rep.devices)
+    untested = sum(d.status in STATUS_TEXT for d in rep.devices)
+    lines.append(verdict(rep.device_type, len(rep.devices), failed, untested)
+                 + (" See the reasons above." if failed or untested else ""))
     return "\n".join(lines)

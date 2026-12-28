@@ -23,6 +23,8 @@ from typing import List, Optional, Tuple
 
 import torch
 
+DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+
 
 @dataclass
 class DeviceInfo:

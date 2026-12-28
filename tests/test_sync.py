@@ -45,9 +45,9 @@ def test_timed_loop_does_not_wait_after_each_run(monkeypatch):
             calls["into"].append(slot)
             return super().checked_matmul_into(x, w, state, res, slot, fault)
 
-    monkeypatch.setattr("sdcwatch.healthcheck.get_backend", lambda *a, **k: Spy("cpu"))
+    monkeypatch.setattr("sdcwatch.preflight.get_backend", lambda *a, **k: Spy("cpu"))
     rep = run_check(seconds=0.3, size=32, dtype="fp32", backend="torch", device_type="cpu")
-    assert calls["sync"] == len(rep.cases)  # one warm-up run per case, nothing in the timed loop
+    assert calls["sync"] == 1 + len(rep.cases)  # the tiny test run and one warm-up run per case, none in the timed loop
     assert len(calls["into"]) == rep.devices[0].iterations > SYNC_EVERY
     assert calls["into"][:SYNC_EVERY + 2] == list(range(SYNC_EVERY)) + [0, 1]  # slots refill after each read
     with pytest.raises(ValueError):

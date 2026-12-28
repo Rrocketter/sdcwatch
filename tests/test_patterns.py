@@ -130,7 +130,7 @@ def test_a_noisy_pattern_does_not_loosen_the_limit_of_another(monkeypatch):
             return y, (r + 1.0 if bool((x == 1).all()) else r)
 
     alone = run_check(seconds=0.1, size=64, dtype="fp32", backend="torch", device_type="cpu")
-    monkeypatch.setattr("sdcwatch.healthcheck.get_backend", lambda *a, **k: NoisyOnes("cpu"))
+    monkeypatch.setattr("sdcwatch.preflight.get_backend", lambda *a, **k: NoisyOnes("cpu"))
     rep = run_check(seconds=0.1, size=64, dtype="fp32", backend="torch", device_type="cpu",
                     patterns=["random", "ones"])
     assert rep.ok

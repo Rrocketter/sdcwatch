@@ -5,7 +5,7 @@ from typing import Optional
 
 import torch
 
-from .base import Backend, DeviceInfo, InjectedFault
+from .base import DTYPES, Backend, DeviceInfo, InjectedFault
 from .torch_generic import TorchBackend
 from .triton_gpu import TritonBackend
 
@@ -25,4 +25,4 @@ def get_backend(name: str = "auto", device_type: Optional[str] = None) -> Backen
     return TorchBackend(device_type)
 
 
-__all__ = ["Backend", "DeviceInfo", "InjectedFault", "TorchBackend", "TritonBackend", "get_backend"]
+__all__ = ["DTYPES", "Backend", "DeviceInfo", "InjectedFault", "TorchBackend", "TritonBackend", "get_backend"]

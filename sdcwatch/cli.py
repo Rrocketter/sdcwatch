@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import traceback
 
 from . import __version__
 from .healthcheck import PATTERNS as PATTERN_NAMES
@@ -37,15 +39,18 @@ def _add_check_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", metavar="PATH", default=None, help="also write the full report as JSON")
 
 
+def _print_notice(text: str) -> None:
+    """Say it at once, not only in the report at the end."""
+    print(f"NOTE: {text}\n", file=sys.stderr, flush=True)
+
+
 def _run(args, inject_on=None):
-    from .backends import get_backend
     from .healthcheck import format_report, run_check
     seconds = 15.0 if args.quick else args.seconds
-    dtype = args.dtype or ("bf16" if get_backend(args.backend, args.device).name == "triton" else "fp32")
     gpus = [int(g) for g in args.gpus.split(",")] if args.gpus else None
-    rep = run_check(seconds=seconds, size=args.size, dtype=dtype, backend=args.backend,
+    rep = run_check(seconds=seconds, size=args.size, dtype=args.dtype, backend=args.backend,
                     device_type=args.device, devices=gpus, threshold=args.threshold, inject_on=inject_on,
-                    patterns=args.patterns)
+                    patterns=args.patterns, on_notice=_print_notice)
     print(format_report(rep))
     if args.json:
         with open(args.json, "w") as fh:
@@ -55,6 +60,16 @@ def _run(args, inject_on=None):
 
 
 def main(argv=None) -> int:
+    code = _main(argv)
+    from .preflight import threads_are_stuck
+    if threads_are_stuck():  # a GPU stopped responding, and a normal exit would wait for it
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+    return code
+
+
+def _main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sdcwatch", description="Find GPUs that compute wrong answers silently.")
     ap.add_argument("--version", action="version", version=f"sdcwatch {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -108,16 +123,18 @@ def main(argv=None) -> int:
                   f"sizes {', '.join(map(str, sizes))}, dtype {args.dtype}. Ctrl-C stops it with a summary.")
             summary = run_burnin(args.hours, args.cycle_minutes * 60, sizes, args.dtype, args.patterns, args.backend,
                                  args.device, gpus, args.keep_going, args.jsonl,
-                                 on_cycle=lambda rec, rep: print(format_cycle(rec, rep), flush=True))
+                                 on_cycle=lambda rec, rep: print(format_cycle(rec, rep), flush=True),
+                                 on_notice=_print_notice)
             print(format_summary(summary))
             if args.json:
                 with open(args.json, "w") as fh:
                     json.dump(summary.to_dict(), fh, indent=2)
-            return 1 if not summary.ok else (130 if summary.interrupted else 0)
+            return 1 if summary.failed_cycles else 2 if summary.untested_cycles else (130 if summary.interrupted else 0)
 
         if args.cmd == "selftest":
             from .backends import get_backend
-            from .healthcheck import device_label
+            from .healthcheck import STATUS_TEXT, device_label
+            from .preflight import GPU
             devs = get_backend(args.backend, args.device).devices()
             if args.gpus:
                 keep = {int(g) for g in args.gpus.split(",")}
@@ -130,6 +147,9 @@ def main(argv=None) -> int:
             hit = next((d for d in rep.devices if d.index == target), None)
             groups = list(rep.limits)
             missed = [g for g in groups if hit is None or not hit.by_pattern.get(g, {}).get("checksum_failures")]
+            if hit is not None and hit.error or any(d.status in STATUS_TEXT for d in rep.devices):
+                print("\nSelf-test not finished: a device stopped with an error. See the reasons above.")
+                return 1 if any(d.error_kind == GPU for d in rep.devices) else 2  # the flipped bit is no fault
             where_run = device_label(rep.device_type, target)
             cpu_note = " No GPU was tested." if rep.device_type == "cpu" else ""
             by_repeat = hit is not None and hit.repeat_mismatches > 0
@@ -153,9 +173,13 @@ def main(argv=None) -> int:
         if line:
             print()
             print(line)
-        return 0 if rep.ok else 1
+        return rep.exit_code
     except RuntimeError as e:
         print(f"sdcwatch: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # Python would exit with 1, which means a failed GPU here
+        traceback.print_exc()
+        print(f"sdcwatch: the check could not run ({type(e).__name__}: {e})", file=sys.stderr)
         return 2
 
 

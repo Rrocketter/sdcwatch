@@ -137,7 +137,7 @@ def test_warmup_reports_a_device_that_fails_and_keeps_the_others():
     cpu = torch.device("cpu")
     devs = [DeviceInfo(0, "CPU", cpu), DeviceInfo(1, "CPU", cpu)]
     errors, noise, wrong = _warmup(be, devs, make_cases(32, ["fp32"], ["random"])[:1])
-    assert list(errors) == [1] and "compile failed" in errors[1] and not wrong
+    assert list(errors) == [1] and "compile failed" in errors[1].text and not wrong
     assert list(noise) == [0] and noise[0]["fp32/random"] < 1.0
 
 
@@ -199,8 +199,7 @@ class _StuckBackend(TorchBackend):
 
 @pytest.mark.parametrize("dtype", ["bf16", "fp32"])
 def test_a_fault_present_at_the_start_cannot_set_its_own_limit(monkeypatch, dtype):
-    import sdcwatch.healthcheck as hc
-    monkeypatch.setattr(hc, "get_backend", lambda name, device_type=None: _StuckBackend("cpu"))
+    monkeypatch.setattr("sdcwatch.preflight.get_backend", lambda name, device_type=None: _StuckBackend("cpu"))
     rep = run_check(seconds=0.2, size=512, dtype=dtype, backend="torch", device_type="cpu")
     d = rep.devices[0]
     assert d.status == "fail", format_report(rep)
@@ -285,7 +284,7 @@ def test_a_sign_flip_in_the_kernel_from_the_start_fails_the_check(monkeypatch):
         def checked_matmul_into(self, x, w, state, res, slot, fault=None):
             return super().checked_matmul_into(x, w, state, res, slot, fault or self._fault(x))
 
-    monkeypatch.setattr(hc, "get_backend", lambda name, device_type=None: Stuck())
+    monkeypatch.setattr("sdcwatch.preflight.get_backend", lambda name, device_type=None: Stuck())
     rep = run_check(seconds=0.5, size=2048, dtype="bf16", devices=[0], workers="thread")
     d = rep.devices[0]
     assert d.status == "fail", format_report(rep)
@@ -334,7 +333,7 @@ def test_torch_backend_never_fails_a_healthy_gpu(monkeypatch, size, older_pytorc
     or all outputs of the ones pattern round the same way. Up to 0.3.5 healthy GPUs failed."""
     import sdcwatch.healthcheck as hc
     be, d = _cuda_backend(older_pytorch)
-    monkeypatch.setattr(hc, "get_backend", lambda *a, **k: be)
+    monkeypatch.setattr("sdcwatch.preflight.get_backend", lambda *a, **k: be)
     rep = run_check(seconds=0.2, size=size, dtype="all", patterns=list(hc.PATTERNS), devices=[0], workers="thread")
     assert rep.ok, format_report(rep)
     assert all(d.by_pattern.keys() == rep.limits.keys() for d in rep.devices)

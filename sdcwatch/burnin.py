@@ -20,8 +20,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
-from .backends import get_backend
-from .healthcheck import DTYPES, PATTERNS, Report, device_label, format_report, run_check, skipped_groups, verdict
+from .healthcheck import (PATTERNS, STATUS_TEXT, Report, device_label, format_report, run_check, skipped_groups,
+                          status_text, verdict)
+from .preflight import make_plan
 
 SIZES = (1024, 2048, 4096)
 
@@ -33,12 +34,15 @@ class BurninSummary:
     interrupted: bool = False
     failed_cycles: List[int] = field(default_factory=list)
     first_failure: Optional[dict] = None  # cycle, seconds since start, failing devices and reasons
+    untested_cycles: List[int] = field(default_factory=list)  # no GPU failed, but one could not be tested
+    first_untested: Optional[dict] = None  # the same for the first of these
+    notice: Optional[str] = None  # why the torch backend was used instead of the Triton kernel
     device_type: str = "cuda"  # what was tested: cuda (also ROCm), mps or cpu
     devices: Dict[int, dict] = field(default_factory=dict)  # per device: runs, failed cycles, sensor maxima
 
     @property
     def ok(self) -> bool:
-        return not self.failed_cycles
+        return not self.failed_cycles and not self.untested_cycles
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -50,7 +54,7 @@ def _cycle_record(cycle: int, rep: Report, elapsed: float) -> dict:
     return {
         "cycle": cycle, "size": rep.size, "elapsed_s": round(elapsed, 1), "ok": rep.ok,
         "dtype": rep.dtype, "patterns": rep.patterns, "limits": rep.limits, "limit_source": rep.threshold_source,
-        "device_type": rep.device_type, "skipped": rep.skipped,
+        "device_type": rep.device_type, "skipped": rep.skipped, "backend": rep.backend, "notice": rep.notice,
         "devices": [{
             "index": d.index, "name": d.name, "status": d.status, "runs": d.iterations,
             "tflops": round(d.tflops, 2), "max_ratio": d.max_ratio,
@@ -64,9 +68,10 @@ def _update(summary: BurninSummary, rec: dict) -> None:
     summary.device_type = rec["device_type"]
     for d in rec["devices"]:
         s = summary.devices.setdefault(d["index"], {"name": d["name"], "runs": 0, "failed_cycles": 0,
-                                                     "max_temp_c": None, "max_power_w": None})
+                                                     "untested_cycles": 0, "max_temp_c": None, "max_power_w": None})
         s["runs"] += d["runs"]
-        s["failed_cycles"] += d["status"] != "pass"
+        s["failed_cycles"] += d["status"] == "fail"
+        s["untested_cycles"] += d["status"] in STATUS_TEXT
         sens = d["sensors"] or {}
         for key, out in (("temp_c", "max_temp_c"), ("power_w", "max_power_w")):
             hi = (sens.get(key) or {}).get("max")
@@ -78,21 +83,28 @@ def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] 
                patterns: Optional[List[str]] = None, backend: str = "auto", device_type: Optional[str] = None,
                devices: Optional[List[int]] = None, keep_going: bool = False, jsonl: Optional[str] = None,
                inject_on: Optional[int] = None, inject_cycle: Optional[int] = None,
-               on_cycle: Optional[Callable[[dict, Report], None]] = None) -> BurninSummary:
+               on_cycle: Optional[Callable[[dict, Report], None]] = None,
+               on_notice: Optional[Callable[[str], None]] = None) -> BurninSummary:
     """Run check cycles until `hours` have passed (a cycle that has started is finished).
 
     inject_on / inject_cycle (tests and demos): flip a bit on that device in that
     cycle, as `sdcwatch selftest` does.
     on_cycle(record, report) is called after each cycle.
+    on_notice(text) is called once if the Triton kernel does not compile and the torch
+    backend takes over. The backend is picked at the start and stays the same.
     """
     if hours <= 0 or cycle_seconds <= 0 or not sizes:
         raise ValueError("hours and cycle_seconds must be positive, and sizes not empty")
     patterns = list(patterns or PATTERNS)
-    be = get_backend(backend, device_type)
-    devs = [d for d in be.devices() if devices is None or d.index in devices]
+    plan = make_plan(backend, device_type, devices, dtype)
+    if plan.notice:
+        backend, device_type = plan.backend.name, plan.devices[0].torch_device.type
+        if on_notice is not None:
+            on_notice(plan.notice)
     for size in sizes:  # refuse a size with nothing to test now, not hours into the run
-        skipped_groups(be, devs, size, list(DTYPES) if dtype == "all" else dtype.split(","), patterns)
-    summary = BurninSummary()
+        if plan.usable:
+            skipped_groups(plan.backend, plan.usable, size, plan.dtypes, patterns, plan.unsupported)
+    summary = BurninSummary(notice=plan.notice)
     limits: Dict[int, Dict[str, float]] = {}
     start = time.time()
     out = open(jsonl, "a") if jsonl else None
@@ -108,6 +120,7 @@ def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] 
             rep = run_check(seconds=cycle_seconds, size=size, dtype=dtype, backend=backend, device_type=device_type,
                             devices=devices, patterns=patterns, limits=limits.get(size),
                             inject_on=inject_on if cycle == inject_cycle else None)
+            rep.notice = plan.notice
             if size not in limits and rep.ok:
                 limits[size] = dict(rep.limits)  # calibrated on a clean cycle: keep for this size
             elapsed = time.time() - start
@@ -120,11 +133,15 @@ def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] 
             if on_cycle is not None:
                 on_cycle(rec, rep)
             if not rep.ok:
-                summary.failed_cycles.append(cycle)
-                if summary.first_failure is None:
-                    summary.first_failure = {
-                        "cycle": cycle, "size": size, "seconds_since_start": round(elapsed, 1),
-                        "devices": {d.index: d.reasons for d in rep.devices if d.status != "pass"}}
+                first = {"cycle": cycle, "size": size, "seconds_since_start": round(elapsed, 1),
+                         "devices": {d.index: d.reasons for d in rep.devices
+                                     if d.status == "fail" or not rep.failed and d.status != "pass"}}
+                if rep.failed:
+                    summary.failed_cycles.append(cycle)
+                    summary.first_failure = summary.first_failure or first
+                else:
+                    summary.untested_cycles.append(cycle)
+                    summary.first_untested = summary.first_untested or first
                 if not keep_going:
                     break
     except KeyboardInterrupt:
@@ -145,7 +162,7 @@ def format_cycle(rec: dict, rep: Report) -> str:
     parts = [f"cycle {rec['cycle']:>3}  size {rec['size']:>5}  {h:d}:{m:02d}:{s:02d}"]
     for d in rec["devices"]:
         temp = ((d["sensors"] or {}).get("temp_c") or {}).get("max")
-        parts.append(f"{device_label(rep.device_type, d['index'])} {d['status'].upper()} {d['tflops']:.1f} TFLOP/s"
+        parts.append(f"{device_label(rep.device_type, d['index'])} {status_text(d['status'])} {d['tflops']:.1f} TFLOP/s"
                      + (f" {temp:.0f}C" if temp is not None else ""))
     if rep.skipped:
         parts.append(f"(not tested: {', '.join(rep.skipped)})")
@@ -165,13 +182,18 @@ def format_summary(s: BurninSummary) -> str:
             extra.append(f"max {d['max_power_w']:.0f} W")
         lines.append(f"  {device_label(s.device_type, i)} {d['name']}: {d['runs']} runs, "
                      f"{d['failed_cycles']} failed cycles"
+                     + (f", {d['untested_cycles']} cycles not tested" if d["untested_cycles"] else "")
                      + (", " + ", ".join(extra) if extra else ""))
-    result = verdict(s.device_type, len(s.devices), sum(d["failed_cycles"] > 0 for d in s.devices.values()))
-    if s.first_failure:
-        f = s.first_failure
-        lines.append(f"First failure: cycle {f['cycle']} (size {f['size']}), {f['seconds_since_start'] / 60:.1f} min "
+    failed = sum(d["failed_cycles"] > 0 for d in s.devices.values())
+    untested = sum(d["untested_cycles"] > 0 and not d["failed_cycles"] for d in s.devices.values())
+    result = verdict(s.device_type, len(s.devices), failed, untested)
+    if s.notice:
+        lines.append(f"NOTE: {s.notice}")
+    if s.first_failure or s.first_untested:
+        f = s.first_failure or s.first_untested
+        lines.append(f"First {'failure' if s.first_failure else 'cycle that could not finish'}: cycle {f['cycle']} (size {f['size']}), {f['seconds_since_start'] / 60:.1f} min "
                      f"after the start, on {', '.join(device_label(s.device_type, i) for i in f['devices'])}.")
-        lines.append(f"FAILED: {result} See the cycle report above.")
+        lines.append(f"{'FAILED' if s.first_failure else 'NOT FINISHED'}: {result} See the cycle report above.")
     elif s.cycles:
         lines.append(f"PASSED: every cycle passed. {result}")
     return "\n".join(lines)

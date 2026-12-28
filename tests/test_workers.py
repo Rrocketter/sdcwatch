@@ -100,7 +100,8 @@ def test_a_worker_stops_when_its_parent_is_gone():
     try:
         pickle.dump(("torch", "cpu", 0, 32, ["fp32"], ["random"], {"fp32/random": 1.0}, {}, 4), p.stdin)
         p.stdin.flush()
-        assert pickle.load(p.stdout) == "ready"
+        while (msg := pickle.load(p.stdout)) != "ready":
+            assert msg == ("alive", 0, 0)
         pickle.dump(time.time() + 600, p.stdin)
         p.stdin.flush()
         time.sleep(1)
