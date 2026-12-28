@@ -20,7 +20,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
-from .healthcheck import PATTERNS, Report, device_label, format_report, run_check, verdict
+from .backends import get_backend
+from .healthcheck import DTYPES, PATTERNS, Report, device_label, format_report, run_check, skipped_groups, verdict
 
 SIZES = (1024, 2048, 4096)
 
@@ -49,7 +50,7 @@ def _cycle_record(cycle: int, rep: Report, elapsed: float) -> dict:
     return {
         "cycle": cycle, "size": rep.size, "elapsed_s": round(elapsed, 1), "ok": rep.ok,
         "dtype": rep.dtype, "patterns": rep.patterns, "limits": rep.limits, "limit_source": rep.threshold_source,
-        "device_type": rep.device_type,
+        "device_type": rep.device_type, "skipped": rep.skipped,
         "devices": [{
             "index": d.index, "name": d.name, "status": d.status, "runs": d.iterations,
             "tflops": round(d.tflops, 2), "max_ratio": d.max_ratio,
@@ -87,6 +88,10 @@ def run_burnin(hours: float, cycle_seconds: float = 300.0, sizes: Sequence[int] 
     if hours <= 0 or cycle_seconds <= 0 or not sizes:
         raise ValueError("hours and cycle_seconds must be positive, and sizes not empty")
     patterns = list(patterns or PATTERNS)
+    be = get_backend(backend, device_type)
+    devs = [d for d in be.devices() if devices is None or d.index in devices]
+    for size in sizes:  # refuse a size with nothing to test now, not hours into the run
+        skipped_groups(be, devs, size, list(DTYPES) if dtype == "all" else dtype.split(","), patterns)
     summary = BurninSummary()
     limits: Dict[int, Dict[str, float]] = {}
     start = time.time()
@@ -142,6 +147,8 @@ def format_cycle(rec: dict, rep: Report) -> str:
         temp = ((d["sensors"] or {}).get("temp_c") or {}).get("max")
         parts.append(f"{device_label(rep.device_type, d['index'])} {d['status'].upper()} {d['tflops']:.1f} TFLOP/s"
                      + (f" {temp:.0f}C" if temp is not None else ""))
+    if rep.skipped:
+        parts.append(f"(not tested: {', '.join(rep.skipped)})")
     line = "  ".join(parts)
     return line if rep.ok else line + "\n" + format_report(rep)
 

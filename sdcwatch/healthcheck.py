@@ -30,7 +30,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional
+from typing import Collection, Dict, List, Optional
 
 import torch
 
@@ -101,6 +101,7 @@ class Report:
     noise: Dict[str, float] = field(default_factory=dict)   # clean noise (median device) per group
     sensors_note: Optional[str] = None  # why there are no GPU sensor readings, if there are none
     device_type: str = "cuda"  # what was tested: cuda (also ROCm), mps or cpu
+    skipped: Dict[str, str] = field(default_factory=dict)  # pattern groups that were not tested, and why
 
     @property
     def ok(self) -> bool:
@@ -185,9 +186,35 @@ class Case:
         return f"{self.group}#{self.index}"
 
 
-def make_cases(size: int, dtypes: List[str], patterns: List[str]) -> List[Case]:
-    return [Case(dt, name, i, x, w) for dt in dtypes for name in patterns
+def make_cases(size: int, dtypes: List[str], patterns: List[str], skip: Collection[str] = ()) -> List[Case]:
+    """The cases of every dtype and pattern, without the groups ("dtype/pattern") in skip."""
+    return [Case(dt, name, i, x, w) for dt in dtypes for name in patterns if f"{dt}/{name}" not in skip
             for i, (x, w) in enumerate(pattern_inputs(name, size, dt))]
+
+
+def skipped_groups(be: Backend, devs: List[DeviceInfo], size: int, dtypes: List[str],
+                   patterns: List[str]) -> Dict[str, str]:
+    """The pattern groups that the backend cannot check at this size, and why.
+
+    Raises RuntimeError if nothing would be left to test."""
+    skipped: Dict[str, str] = {}
+    for dt in dtypes:
+        for name in patterns:
+            for d in devs:
+                why = be.cannot_check(d.torch_device, DTYPES[dt], size, name)
+                if why:
+                    skipped[f"{dt}/{name}"] = why
+                    break
+    if skipped and len(skipped) == len(set(dtypes)) * len(set(patterns)):
+        raise RuntimeError(f"nothing to test at size {size}. {_format_skipped(skipped)}")
+    return skipped
+
+
+def _format_skipped(skipped: Dict[str, str]) -> str:
+    by_reason: Dict[str, List[str]] = defaultdict(list)
+    for g, why in skipped.items():
+        by_reason[why].append(g)
+    return " ".join(f"Not tested: {', '.join(gs)} ({why})." for why, gs in by_reason.items())
 
 
 def _digest(y: torch.Tensor) -> str:
@@ -321,7 +348,7 @@ def _run_device(backend: Backend, dev: DeviceInfo, cases: List[Case], deadline: 
 
 def _device_worker(send, recv, backend: str, device_type: Optional[str], index: int, size: int,
                    dtypes: List[str], patterns: List[str], limits: Dict[str, float],
-                   inject: Dict[int, InjectedFault], sync_every: int) -> None:
+                   inject: Dict[int, InjectedFault], sync_every: int, skip: Collection[str] = ()) -> None:
     """Run _run_device for one GPU in a worker process.
 
     Threads share one Python interpreter lock, and the host work of a run (mostly
@@ -340,7 +367,7 @@ def _device_worker(send, recv, backend: str, device_type: Optional[str], index: 
         be = get_backend(backend, device_type)
         dev = next(d for d in be.devices() if d.index == index)
         result.name = dev.name
-        cases = make_cases(size, dtypes, patterns)
+        cases = make_cases(size, dtypes, patterns, skip)
         if dev.torch_device.type == "cuda":
             torch.cuda.set_device(dev.torch_device)
         scratch = torch.zeros(1, device=dev.torch_device)
@@ -402,7 +429,7 @@ def _exit_when_parent_is_gone(inp, finished: threading.Event) -> None:
 def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceResult], seconds: float,
                       size: int, dtypes: List[str], patterns: List[str], limits: Dict[str, float],
                       inject_on: Optional[int], plan: Dict[int, InjectedFault], sync_every: int,
-                      sensors: SensorLog) -> float:
+                      sensors: SensorLog, skip: Collection[str] = ()) -> float:
     """Run each device in a worker process and fill in results. Returns the start time.
 
     The workers are started with subprocess and import only sdcwatch, from the
@@ -430,7 +457,7 @@ def _run_in_processes(be: Backend, devs: List[DeviceInfo], results: List[DeviceR
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             procs[d.index] = p
             pickle.dump((be.name, d.torch_device.type, d.index, size, dtypes, patterns, limits,
-                         plan if inject_on == d.index else {}, sync_every), p.stdin)
+                         plan if inject_on == d.index else {}, sync_every, list(skip)), p.stdin)
             p.stdin.flush()
             threading.Thread(target=read, args=(d.index, p.stdout), daemon=True).start()
 
@@ -685,6 +712,9 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     workers: "process" runs each device in its own process, "thread" in a thread
     of this process. "auto" uses processes for two or more GPUs, where threads
     slow each other down, and threads otherwise.
+
+    Patterns that the backend cannot check at this size are left out and listed in
+    Report.skipped. If none is left, this raises RuntimeError.
     """
     dtypes = list(DTYPES) if dtype == "all" else [t.strip() for t in dtype.split(",") if t.strip()]
     bad = [t for t in dtypes if t not in DTYPES]
@@ -708,7 +738,8 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     if be.name == "triton" and devs[0].torch_device.type == "cpu":
         size = min(size, 128)  # Triton interpreter: correctness only
     patterns = list(patterns or DEFAULT_PATTERNS)
-    cases = make_cases(size, dtype.split(","), patterns)
+    skipped = skipped_groups(be, devs, size, dtype.split(","), patterns)
+    cases = make_cases(size, dtype.split(","), patterns, skipped)
     groups = list(dict.fromkeys(c.group for c in cases))
     results = [DeviceResult(d.index, d.name) for d in devs]
     warm_errors, noise, warm_wrong = _warmup(be, devs, cases)
@@ -741,7 +772,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
     try:
         if workers == "process":
             started = _run_in_processes(be, ok_devs, results, seconds, size, dtype.split(","), patterns,
-                                        limits, inject_on, plan, sync_every, sensors)
+                                        limits, inject_on, plan, sync_every, sensors, skipped)
         else:
             started = time.time()
             deadline = started + seconds
@@ -790,7 +821,7 @@ def run_check(seconds: float = 120.0, size: Optional[int] = None, dtype: str = "
         host["cuda"] = str(torch.version.cuda)
     return Report(__version__, be.name, dtype, size, seconds, max(limits.values()), started, host, results,
                   inject_on, clean_noise, source, patterns, [c.label for c in cases], limits, group_noise,
-                  sensors.note, devs[0].torch_device.type)
+                  sensors.note, devs[0].torch_device.type, skipped)
 
 
 def device_label(device_type: str, index: int) -> str:
@@ -838,6 +869,8 @@ def format_report(rep: Report) -> str:
             nz = rep.noise.get(g)
             lines.append(f"     {g:<18} {(f'{nz:.3g}' if nz is not None else '-'):>12} {lim:>10.3g} "
                          f"{(f'{max(seen):.3g}' if seen else '-'):>11}")
+    if rep.skipped:
+        lines += ["", _format_skipped(rep.skipped)]
     if rep.sensors_note:
         lines.append(f"Sensors: {rep.sensors_note}.")
     if rep.injected_on is not None:

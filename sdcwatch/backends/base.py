@@ -46,6 +46,14 @@ class Backend(ABC):
     def devices(self) -> List[DeviceInfo]:
         """Devices this backend can check on this machine."""
 
+    def cannot_check(self, device: torch.device, dtype: torch.dtype, size: int, pattern: str) -> Optional[str]:
+        """Why this backend cannot check this input pattern, or None if it can.
+
+        For inputs where a healthy device would look wrong. The health check leaves them
+        out and says so, instead of reporting the device as bad.
+        """
+        return None
+
     @abstractmethod
     def prepare(self, w: torch.Tensor) -> object:
         """Precompute what the check needs from the weights (column sums)."""

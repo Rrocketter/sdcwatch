@@ -317,60 +317,116 @@ needs_cuda = pytest.mark.skipif(not torch.cuda.is_available() or ta.INTERPRET or
                                 reason="needs an NVIDIA GPU")
 
 
-@needs_cuda
-@pytest.mark.parametrize("fp32_output", [True, False], ids=["fp32-output", "older-pytorch"])
-@pytest.mark.parametrize("size", [960, 1000, 1024, 1032, 1280, 2047])
-def test_torch_backend_passes_a_healthy_gpu_where_cublas_rounds_twice(size, fp32_output):
-    """At these sizes cuBLAS on an RTX A4000 adds up the K terms in two or three parts and rounds
-    after each part. Up to 0.3.5 the torch backend reported healthy GPUs as wrong because of it."""
-    from sdcwatch.healthcheck import PATTERNS, _bits_differ, _warmup, make_cases
-    be = TorchBackend("cuda")
-    dev = be.devices()[0]
-    if not fp32_output:
-        be._fp32_output = {(dev.torch_device, dt): False for dt in (torch.bfloat16, torch.float16)}
-    cases = make_cases(size, ["bf16", "fp16"], list(PATTERNS))
-    errors, _, wrong = _warmup(be, [dev], cases)
-    assert not errors and not wrong, wrong
-    x, w = cases[0].x.to(dev.torch_device), cases[0].w.to(dev.torch_device)
-    st = be.prepare(w)
-    y = be.checked_matmul(x, w, st)[0]
-    assert y.dtype == x.dtype and not _bits_differ(y, be.checked_matmul(x, w, st)[0])
-
-
-@needs_cuda
-@pytest.mark.parametrize("fp32_output", [True, False], ids=["fp32-output", "older-pytorch"])
-@pytest.mark.parametrize("dtype,size", [("bf16", 1027), ("bf16", 1443), ("fp16", 2051)])
-def test_torch_backend_passes_when_every_output_rounds_the_same_way(dtype, size, fp32_output):
-    """Every output of the ones pattern is the size, and these sizes are not bf16 or fp16 numbers.
-    The rounding then adds up over a row, and up to 0.3.5 it went over the largest limit in bf16."""
-    from sdcwatch.healthcheck import _calibrate, pattern_inputs
+def _cuda_backend(older_pytorch):
+    """older_pytorch: act like PyTorch 2.1 to 2.7, which cannot return a bf16 product in fp32."""
     be = TorchBackend("cuda")
     d = be.devices()[0].torch_device
-    if not fp32_output:
-        be._fp32_output = {(d, DTYPE[dtype]): False}
-    x, w = (t.to(d) for t in pattern_inputs("ones", size, dtype)[0])
-    st = be.prepare(w)
-    y, clean = be.checked_matmul(x, w, st)
-    assert y[0, 0].item() != size
-    assert clean <= 1e-4
-    # a flip of the lowest bit of one stored output is over the limit that this clean run sets
-    assert be.checked_matmul(x, w, st, InjectedFault(3, 5, 0))[1] > _calibrate({0: clean})
+    if older_pytorch:
+        be._fp32_output = {(d, dt): False for dt in DTYPE.values()}
+    return be, d
+
+
+@needs_cuda
+@pytest.mark.parametrize("older_pytorch", [False, True], ids=["this-pytorch", "older-pytorch"])
+@pytest.mark.parametrize("size", [511, 960, 1000, 1024, 1027, 1280, 1443, 2047])
+def test_torch_backend_never_fails_a_healthy_gpu(monkeypatch, size, older_pytorch):
+    """At these sizes cuBLAS on an RTX A4000 adds up the K terms in parts and rounds after each part,
+    or all outputs of the ones pattern round the same way. Up to 0.3.5 healthy GPUs failed."""
+    import sdcwatch.healthcheck as hc
+    be, d = _cuda_backend(older_pytorch)
+    monkeypatch.setattr(hc, "get_backend", lambda *a, **k: be)
+    rep = run_check(seconds=0.2, size=size, dtype="all", patterns=list(hc.PATTERNS), devices=[0], workers="thread")
+    assert rep.ok, format_report(rep)
+    assert all(d.by_pattern.keys() == rep.limits.keys() for d in rep.devices)
+    if be._returns_fp32(d, torch.bfloat16):
+        assert not rep.skipped
+    elif size in (511, 960, 1000, 1024, 1027, 2047):
+        assert {g for g in rep.skipped if g.startswith("bf16")} == {f"bf16/{p}" for p in hc.PATTERNS}
+        assert "PyTorch 2.8" in format_report(rep)
+
+
+@needs_cuda
+def test_fp32_output_is_the_same_bf16_multiply():
+    """Where cuBLAS rounds once anyway, asking for fp32 output changes no bit of the result."""
+    from sdcwatch.healthcheck import pattern_inputs
+    be, d = _cuda_backend(False)
+    for dtype in DTYPE:
+        x, w = (t.to(d) for t in pattern_inputs("random", 2048, dtype)[0])
+        assert torch.equal(be._product(x, w).to(x.dtype), x @ w.t())
 
 
 @needs_cuda
 def test_torch_backend_puts_the_tf32_setting_back():
     prev = torch.backends.cuda.matmul.allow_tf32
-    be = TorchBackend("cuda")
-    x = torch.ones(8, 8, device="cuda:0", dtype=torch.bfloat16)
     try:
         for setting in (True, False):
-            for known in ({}, {(x.device, x.dtype): False}):
+            for older in (False, True):
+                be, d = _cuda_backend(older)
+                x = torch.ones(8, 8, device=d, dtype=torch.bfloat16)
                 torch.backends.cuda.matmul.allow_tf32 = setting
-                be._fp32_output = known
                 assert (be._product(x, x) == 8).all()
                 assert torch.backends.cuda.matmul.allow_tf32 is setting
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+def test_a_flip_of_the_lowest_bit_is_seen_when_the_rounding_is_left_out(monkeypatch):
+    """With an fp32 product the sums do not hold the bf16 rounding, but do hold a change in the stored output."""
+    from sdcwatch.healthcheck import _calibrate, pattern_inputs
+    be = TorchBackend("cpu")
+    monkeypatch.setattr(be, "_product", lambda x, w: x.float() @ w.float().t())
+    x, w = pattern_inputs("ones", 1027, "bf16")[0]
+    st = be.prepare(w)
+    y, clean = be.checked_matmul(x, w, st)
+    assert y.dtype == torch.bfloat16 and y[0, 0].item() == 1024 and clean <= 1e-4
+    assert be.checked_matmul(x, w, st, InjectedFault(3, 5, 0))[1] > _calibrate({0: clean})
+
+
+def test_ones_is_skipped_where_every_output_rounds_the_same_way(capsys):
+    """1027 is 1024 in bf16. A healthy CPU or Mac failed the ones pattern there."""
+    rep = run_check(seconds=0.1, size=1027, dtype="bf16,fp32", patterns=["ones", "random"], backend="torch",
+                    device_type="cpu")
+    assert rep.ok, format_report(rep)
+    assert set(rep.skipped) == {"bf16/ones"}
+    assert set(rep.limits) == {"bf16/random", "fp32/ones", "fp32/random"}
+    assert "Not tested: bf16/ones" in format_report(rep) and "1027" in rep.skipped["bf16/ones"]
+    # nothing left: refuse, with exit code 2 and no verdict on the device
+    assert main(["check", "--backend", "torch", "--device", "cpu", "--dtype", "bf16", "--patterns", "ones",
+                 "--size", "1027", "--seconds", "0.1"]) == 2
+    out = capsys.readouterr()
+    assert "nothing to test at size 1027" in out.err and "FAIL" not in out.out
+
+
+def test_burnin_refuses_a_size_with_nothing_to_test_before_it_starts():
+    from sdcwatch.burnin import run_burnin
+    seen = []
+    with pytest.raises(RuntimeError, match="nothing to test at size 1027"):
+        run_burnin(0.0001, 0.1, [32, 1027], "bf16", ["ones"], "torch", "cpu", on_cycle=lambda *a: seen.append(a))
+    assert not seen
+
+
+def test_the_probe_finds_a_product_that_is_rounded_in_parts():
+    from sdcwatch.backends.torch_generic import _rounds_more_than_once
+    cpu, n = torch.device("cpu"), 96
+
+    def parts(edges):
+        def product(x, w):
+            y = torch.zeros(n, n, dtype=x.dtype)
+            for a, b in edges:
+                y = (y.float() + x[:, a:b].float() @ w[:, a:b].float().t()).to(x.dtype)
+            return y
+        return product
+
+    def broken(x, w):  # a faulty GPU, not parts of K: go on to the check, which fails it
+        y = parts([(0, 40), (40, n)])(x, w)
+        y[7, 9] = 3.0
+        return y
+    for dt in DTYPE.values():
+        assert not _rounds_more_than_once(parts([(0, n)]), cpu, dt, n)
+        assert _rounds_more_than_once(parts([(0, 40), (40, n)]), cpu, dt, n)
+        assert _rounds_more_than_once(parts([(40, n), (0, 40)]), cpu, dt, n)
+        assert _rounds_more_than_once(parts([(0, 24), (24, 48), (48, 72), (72, n)]), cpu, dt, n)
+        assert not _rounds_more_than_once(broken, cpu, dt, n)
 
 
 def test_reference_check_still_rejects_a_product_that_was_rounded_twice():
