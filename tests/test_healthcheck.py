@@ -312,6 +312,67 @@ def test_reference_check_above_the_full_size_ranks_rows_by_blocks(monkeypatch, d
         assert why is not None and f"[{row}, {col}]" in why
 
 
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available() or ta.INTERPRET or torch.version.hip is not None,
+                                reason="needs an NVIDIA GPU")
+
+
+@needs_cuda
+@pytest.mark.parametrize("fp32_output", [True, False], ids=["fp32-output", "older-pytorch"])
+@pytest.mark.parametrize("size", [960, 1000, 1024, 1032, 1280, 2047])
+def test_torch_backend_passes_a_healthy_gpu_where_cublas_rounds_twice(size, fp32_output):
+    """At these sizes cuBLAS on an RTX A4000 adds up the K terms in two parts and rounds each part
+    to bf16. Up to 0.3.5 the torch backend reported healthy GPUs as wrong because of it."""
+    from sdcwatch.healthcheck import PATTERNS, _bits_differ, _warmup, make_cases
+    be = TorchBackend("cuda")
+    dev = be.devices()[0]
+    if not fp32_output:
+        be._fp32_output = {(dev.torch_device, dt): False for dt in (torch.bfloat16, torch.float16)}
+    cases = make_cases(size, ["bf16", "fp16"], list(PATTERNS))
+    errors, _, wrong = _warmup(be, [dev], cases)
+    assert not errors and not wrong, wrong
+    x, w = cases[0].x.to(dev.torch_device), cases[0].w.to(dev.torch_device)
+    y = be._product(x, w)
+    assert y.dtype == x.dtype and not _bits_differ(y, be._product(x, w))
+
+
+@needs_cuda
+def test_torch_backend_puts_the_tf32_setting_back():
+    prev = torch.backends.cuda.matmul.allow_tf32
+    be = TorchBackend("cuda")
+    x = torch.ones(8, 8, device="cuda:0", dtype=torch.bfloat16)
+    try:
+        for setting in (True, False):
+            for known in ({}, {(x.device, x.dtype): False}):
+                torch.backends.cuda.matmul.allow_tf32 = setting
+                be._fp32_output = known
+                assert (be._product(x, x) == 8).all()
+                assert torch.backends.cuda.matmul.allow_tf32 is setting
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+def test_reference_check_still_rejects_a_product_that_was_rounded_twice():
+    """The fix for the torch backend is in how it multiplies. The tolerance was not widened:
+    a bf16 product made in two parts, each rounded, is still outside it."""
+    from sdcwatch.healthcheck import _verify_output, pattern_inputs
+    x, w = pattern_inputs("random", 1024, "bf16")[0]
+    xf, wf = x.float(), w.float()
+    assert _verify_output(x, w, (xf @ wf.t()).to(x.dtype)) is None
+    first = (xf[:, :384] @ wf[:, :384].t()).to(x.dtype)
+    twice = (first.float() + xf[:, 384:] @ wf[:, 384:].t()).to(x.dtype)
+    assert _verify_output(x, w, twice) is not None
+
+
+@pytest.mark.parametrize("error", [TypeError, RuntimeError])
+def test_a_pytorch_without_fp32_output_is_recognized(monkeypatch, error):
+    from sdcwatch.backends import torch_generic
+
+    def mm(*args, **kwargs):
+        raise error("no out_dtype")
+    monkeypatch.setattr(torch, "mm", mm)
+    assert torch_generic._has_fp32_output(torch.device("cpu"), torch.bfloat16) is False
+
+
 def test_calibrated_limit_is_tighter_than_64x():
     from sdcwatch.healthcheck import CALIBRATION_MARGIN
     rep = run_check(seconds=0.2, size=256, dtype="bf16", backend="torch", device_type="cpu")

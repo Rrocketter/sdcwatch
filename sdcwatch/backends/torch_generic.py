@@ -7,7 +7,7 @@ Use fp32 here: in bf16 this check misses most small faults (see the README).
 from __future__ import annotations
 
 import math
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -15,11 +15,21 @@ from ..inject import flip_bit
 from .base import Backend, DeviceInfo, InjectedFault
 
 
+def _has_fp32_output(device: torch.device, dtype: torch.dtype) -> bool:
+    """Can this PyTorch return a bf16 or fp16 product in fp32? Newer CUDA builds can."""
+    t = torch.ones(1, 1, device=device, dtype=dtype)
+    try:
+        return torch.mm(t, t, out_dtype=torch.float32).dtype == torch.float32
+    except (TypeError, RuntimeError):
+        return False
+
+
 class TorchBackend(Backend):
     name = "torch"
 
     def __init__(self, device_type: Optional[str] = None) -> None:
         self.device_type = device_type
+        self._fp32_output: Dict[tuple, bool] = {}
 
     def devices(self) -> List[DeviceInfo]:
         dt = self.device_type
@@ -53,15 +63,38 @@ class TorchBackend(Backend):
         res[slot] = r  # stays on the device: no sync
         return y
 
+    def _product(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        """x @ w.T, rounded once to the dtype of x.
+
+        For some shapes (on an RTX A4000 also 1024 x 1024 x 1024) cuBLAS adds up the
+        K terms in two parts and rounds to bf16 or fp16 after each part. That is
+        normal for cuBLAS, but the error is then larger than one rounding, and the
+        CPU reference of the health check reports a healthy GPU as wrong in bf16.
+        So on CUDA the product is asked for in fp32 and rounded here. The multiply is
+        the same bf16 or fp16 one. An older PyTorch cannot do that. There the inputs
+        go in as fp32 with TF32 allowed: TF32 holds every bf16 and fp16 value
+        exactly, and it also runs on the tensor cores.
+        """
+        cuda = x.device.type == "cuda" and torch.version.hip is None
+        prev = torch.backends.cuda.matmul.allow_tf32
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = False  # the check assumes the dtype's own math
+            if not cuda or x.dtype not in (torch.bfloat16, torch.float16):
+                return x @ w.t()
+            key = (x.device, x.dtype)
+            if key not in self._fp32_output:
+                self._fp32_output[key] = _has_fp32_output(*key)
+            if self._fp32_output[key]:
+                return torch.mm(x, w.t(), out_dtype=torch.float32).to(x.dtype)
+            torch.backends.cuda.matmul.allow_tf32 = True
+            return (x.float() @ w.float().t()).to(x.dtype)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev
+
     def _checked(self, x, w, state, fault):
         """(y, worst ratio as a 0-d tensor on the device)."""
         c, cabs, acc = state
-        prev = torch.backends.cuda.matmul.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False  # the check assumes the dtype's own math
-        try:
-            y = x @ w.t()
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = prev
+        y = self._product(x, w)
         if fault is not None:
             flip_bit(y, fault.row * y.shape[1] + fault.col, fault.bit % (32 if y.dtype == torch.float32 else 16))
         xf, yf = x.to(acc), y.to(acc)
