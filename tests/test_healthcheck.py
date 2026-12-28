@@ -312,6 +312,7 @@ def test_reference_check_above_the_full_size_ranks_rows_by_blocks(monkeypatch, d
         assert why is not None and f"[{row}, {col}]" in why
 
 
+DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16}
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available() or ta.INTERPRET or torch.version.hip is not None,
                                 reason="needs an NVIDIA GPU")
 
@@ -320,8 +321,8 @@ needs_cuda = pytest.mark.skipif(not torch.cuda.is_available() or ta.INTERPRET or
 @pytest.mark.parametrize("fp32_output", [True, False], ids=["fp32-output", "older-pytorch"])
 @pytest.mark.parametrize("size", [960, 1000, 1024, 1032, 1280, 2047])
 def test_torch_backend_passes_a_healthy_gpu_where_cublas_rounds_twice(size, fp32_output):
-    """At these sizes cuBLAS on an RTX A4000 adds up the K terms in two parts and rounds each part
-    to bf16. Up to 0.3.5 the torch backend reported healthy GPUs as wrong because of it."""
+    """At these sizes cuBLAS on an RTX A4000 adds up the K terms in two or three parts and rounds
+    after each part. Up to 0.3.5 the torch backend reported healthy GPUs as wrong because of it."""
     from sdcwatch.healthcheck import PATTERNS, _bits_differ, _warmup, make_cases
     be = TorchBackend("cuda")
     dev = be.devices()[0]
@@ -331,8 +332,29 @@ def test_torch_backend_passes_a_healthy_gpu_where_cublas_rounds_twice(size, fp32
     errors, _, wrong = _warmup(be, [dev], cases)
     assert not errors and not wrong, wrong
     x, w = cases[0].x.to(dev.torch_device), cases[0].w.to(dev.torch_device)
-    y = be._product(x, w)
-    assert y.dtype == x.dtype and not _bits_differ(y, be._product(x, w))
+    st = be.prepare(w)
+    y = be.checked_matmul(x, w, st)[0]
+    assert y.dtype == x.dtype and not _bits_differ(y, be.checked_matmul(x, w, st)[0])
+
+
+@needs_cuda
+@pytest.mark.parametrize("fp32_output", [True, False], ids=["fp32-output", "older-pytorch"])
+@pytest.mark.parametrize("dtype,size", [("bf16", 1027), ("bf16", 1443), ("fp16", 2051)])
+def test_torch_backend_passes_when_every_output_rounds_the_same_way(dtype, size, fp32_output):
+    """Every output of the ones pattern is the size, and these sizes are not bf16 or fp16 numbers.
+    The rounding then adds up over a row, and up to 0.3.5 it went over the largest limit in bf16."""
+    from sdcwatch.healthcheck import _calibrate, pattern_inputs
+    be = TorchBackend("cuda")
+    d = be.devices()[0].torch_device
+    if not fp32_output:
+        be._fp32_output = {(d, DTYPE[dtype]): False}
+    x, w = (t.to(d) for t in pattern_inputs("ones", size, dtype)[0])
+    st = be.prepare(w)
+    y, clean = be.checked_matmul(x, w, st)
+    assert y[0, 0].item() != size
+    assert clean <= 1e-4
+    # a flip of the lowest bit of one stored output is over the limit that this clean run sets
+    assert be.checked_matmul(x, w, st, InjectedFault(3, 5, 0))[1] > _calibrate({0: clean})
 
 
 @needs_cuda

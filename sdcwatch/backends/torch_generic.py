@@ -1,8 +1,9 @@
 """Generic backend: plain PyTorch matmul, checksum computed after the fact.
 
 Works on any device PyTorch supports. The check compares the row sums of the
-stored output with x . c, so its noise floor is the output dtype's rounding.
-Use fp32 here: in bf16 this check misses most small faults (see the README).
+output with x . c. On CUDA the product comes back in fp32, so the rounding to bf16
+or fp16 is left out of the sums. On other devices the noise floor is that rounding.
+Use fp32 there: in bf16 the check then misses most small faults (see the README).
 """
 from __future__ import annotations
 
@@ -64,14 +65,14 @@ class TorchBackend(Backend):
         return y
 
     def _product(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        """x @ w.T, rounded once to the dtype of x.
+        """x @ w.T: on CUDA in fp32, also for bf16 and fp16 inputs, else in the dtype of x.
 
         For some shapes (on an RTX A4000 also 1024 x 1024 x 1024) cuBLAS adds up the
-        K terms in two parts and rounds to bf16 or fp16 after each part. That is
+        K terms in two to four parts and rounds to bf16 or fp16 after each part. That is
         normal for cuBLAS, but the error is then larger than one rounding, and the
-        CPU reference of the health check reports a healthy GPU as wrong in bf16.
-        So on CUDA the product is asked for in fp32 and rounded here. The multiply is
-        the same bf16 or fp16 one. An older PyTorch cannot do that. There the inputs
+        CPU reference of the health check reported healthy GPUs as wrong, mostly in bf16.
+        So on CUDA the product is asked for in fp32 and _checked rounds it once. The
+        multiply is still a bf16 or fp16 one. An older PyTorch cannot do that. There the inputs
         go in as fp32 with TF32 allowed: TF32 holds every bf16 and fp16 value
         exactly, and it also runs on the tensor cores.
         """
@@ -85,20 +86,26 @@ class TorchBackend(Backend):
             if key not in self._fp32_output:
                 self._fp32_output[key] = _has_fp32_output(*key)
             if self._fp32_output[key]:
-                return torch.mm(x, w.t(), out_dtype=torch.float32).to(x.dtype)
+                return torch.mm(x, w.t(), out_dtype=torch.float32)
             torch.backends.cuda.matmul.allow_tf32 = True
-            return (x.float() @ w.float().t()).to(x.dtype)
+            return x.float() @ w.float().t()
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev
 
     def _checked(self, x, w, state, fault):
         """(y, worst ratio as a 0-d tensor on the device)."""
         c, cabs, acc = state
-        y = self._product(x, w)
+        p = self._product(x, w)
+        y = p.to(x.dtype)
         if fault is not None:
             flip_bit(y, fault.row * y.shape[1] + fault.col, fault.bit % (32 if y.dtype == torch.float32 else 16))
         xf, yf = x.to(acc), y.to(acc)
         got = yf.sum(1)
+        if p.dtype != y.dtype:
+            # Leave the rounding out of the sum. It can go the same way in every output: 1027 is
+            # 1024 in bf16, so the "ones" pattern failed at that size on healthy GPUs. The product
+            # is rounded a second time here, so a change in the stored output y still counts.
+            got = p.sum(1) + (yf - p.to(y.dtype).to(acc)).sum(1)
         exp = xf @ c
         bound = xf.abs() @ cabs
         n = x.shape[1] + w.shape[0]
