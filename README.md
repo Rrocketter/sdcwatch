@@ -21,7 +21,18 @@ sdcwatch check              # 2 minute check of every GPU on this machine
 
 No pip on the machine? See [Run it without pip](#run-it-without-pip).
 
-> **Status: early.** The fault detection and overhead numbers below come from 3x RTX A4000. Clean checks have also passed on A100 and B200 GPUs (see [Which GPUs it has run on](#which-gpus-it-has-run-on)). sdcwatch has not yet caught a real faulty GPU: every fault so far was injected on purpose. It has not yet run on a large fleet, and its AMD support has not yet run on an AMD GPU. If you run it on your GPUs, please [share your results](#share-your-results).
+**What is tested so far**
+
+- 25.7 million checked multiplies in 5 h 43 min on a healthy RTX A4000, with no false alarms. This burn-in repeats a fixed set of inputs on one GPU.
+- Clean checks on 2x A100 and 8x B200, run by another person. See [Which GPUs it has run on](#which-gpus-it-has-run-on).
+- On an H100, a researcher measured that a lower limit raised detection of injected faults from 75% to 92%, in bf16 at size 2048.
+- It works with PyTorch 2.8 to 2.16.
+
+**What is not proven yet**
+
+- It has not caught a real faulty GPU. Every fault so far was injected on purpose.
+- It has not run on a large fleet or on an AMD GPU.
+- On inputs with a positive mean, another method, V-ABFT, catches more faults. See [the comparison](#comparison-with-v-abft).
 
 ## How it works
 
