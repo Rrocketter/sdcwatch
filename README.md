@@ -178,6 +178,7 @@ Every flag in [Options](#options) works the same way here.
 
 | PyTorch | Triton | Default check in 0.3.6 | Default check in 0.3.5 |
 |---|---|---|---|
+| 2.16.0 | 3.9.0 | works | not tested |
 | 2.15.0 | 3.9.0 | works | works |
 | 2.14.1 | 3.8.0 | works | does not compile |
 | 2.13.0 | 3.7.1 | works | does not compile |
