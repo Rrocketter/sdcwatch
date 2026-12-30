@@ -220,6 +220,37 @@ The Dockerfile installs PyTorch from PyPI, which is set up for x86-64. On ARM no
 
 These tools work well together. sdcwatch covers the gap the others leave.
 
+## Comparison with V-ABFT
+
+[V-ABFT](https://arxiv.org/abs/2602.08043) by Yiheng Gao and co-authors looks at the same checksum difference as sdcwatch, but computes its limit from the mean and spread of the inputs. We let both limits judge the same runs and the same injected faults on an RTX A4000. V-ABFT here is our own implementation of Algorithm 1 in the paper, not the authors' code, and we did not compare speed.
+
+![Share of visible faults caught in bf16 at size 2048, sdcwatch and V-ABFT. The table below has the same numbers.](docs/img/vabft-comparison-bf16-2048.svg)
+
+Visible faults caught in bf16 at size 2048, with 95% intervals. The last column is the number of clean input pairs that a frozen sdcwatch limit flagged by mistake.
+
+| Inputs | sdcwatch, checksum limit only | V-ABFT, 256 columns | False alarms, sdcwatch frozen |
+|---|---|---|---|
+| N(1e-6,1) | 87.4% (85 to 89) | 82.0% (79 to 84) | 0 of 128 |
+| N(1,1) | 64.2% (61 to 67) | 89.4% (87 to 91) | 128 of 128 |
+| U(-1,1) | 89.5% (87 to 91) | 89.5% (87 to 91) | 0 of 128 |
+| truncated N(0,1) | 90.1% (88 to 92) | 90.0% (88 to 92) | 0 of 128 |
+| \|N(0,1)\| | 61.6% (58 to 65) | 94.0% (92 to 95) | 128 of 128 |
+| heavy tail (t3) | 79.2% (77 to 82) | 66.4% (63 to 69) | 0 of 128 |
+
+- **V-ABFT wins on inputs with a positive mean**, N(1,1) and |N(0,1)|, by 25 and 32 points. In fp32 it is also ahead on five of the six input types.
+- sdcwatch wins on heavy-tailed inputs and on N(1e-6,1). The other two are a tie.
+- "Checksum limit only" sets the limit on the inputs it then checks, so false alarms are not expected there, and it had none. V-ABFT with 256 columns had none either. The script prints this rule as "sdcwatch, same input".
+- `sdcwatch check` also compares repeated runs bit for bit, so it can catch one-time faults that this limit misses. This benchmark does not measure that.
+- "Frozen" sets the limit once on N(1e-6,1) and keeps it. This can happen to the in-run monitor when its data changes after calibration: it then flagged every clean pair of positive inputs.
+
+To repeat it on an NVIDIA GPU (about 33 minutes on an A4000):
+
+```bash
+python benchmarks/compare_vabft.py --sizes 1024 2048 4096 --out results/vabft_a4000
+```
+
+[NOTES-benchmark.md](NOTES-benchmark.md) has the other sizes, fp16, fp32 and the limits of this test.
+
 ## Use it inside training
 
 The same check can watch every layer of a PyTorch model while it trains or serves:
